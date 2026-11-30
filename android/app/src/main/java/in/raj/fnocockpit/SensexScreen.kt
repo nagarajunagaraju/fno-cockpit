@@ -60,6 +60,7 @@ fun SensexScreen(api: Api, go: (Screen) -> Unit) {
                 Text("Status: ${st?.optString("stage") ?: "…"}" + (st?.str("error")?.let { " · $it" } ?: ""), color = Mut, fontSize = 11.sp)
             }
         }
+        br?.optJSONObject("checklist")?.let { cl -> item { ChecklistCard(cl) } }
         // active Sensex trade (paper tracked)
         val today = v?.str("day")
         d?.optJSONArray("sig").objs().filter { it.optString("symbol") == "SENSEX" && it.optString("day") == today &&
@@ -233,5 +234,26 @@ fun StrategyLabCard(api: Api) {
             }
         }
         Text(r.optString("criteria"), color = Mut, fontSize = 11.sp)
+    }
+}
+
+@Composable
+private fun ChecklistCard(cl: JSONObject) {
+    Card(border = Acc) {
+        Text("Confirmation checklist (7/7 ayithe ne BUY)", fontWeight = FontWeight.SemiBold)
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            listOf("BULL" to "CE (paiki)", "BEAR" to "PE (kindiki)").forEach { (side, label) ->
+                val xs = cl.optJSONArray(side).objs()
+                val ok = xs.count { it.optBoolean("ok") && !it.isNull("ok") }
+                Column(Modifier.weight(1f)) {
+                    Text("$label  $ok/7", fontWeight = FontWeight.Bold, color = if (ok == 7) Up else if (ok >= 5) Warn else Mut)
+                    xs.forEach { x ->
+                        val mark = if (x.isNull("ok")) "⏳" else if (x.optBoolean("ok")) "✅" else "❌"
+                        Text("$mark ${x.optString("name")}", fontSize = 12.sp)
+                        Text(x.optString("detail"), fontSize = 10.sp, color = Mut)
+                    }
+                }
+            }
+        }
     }
 }

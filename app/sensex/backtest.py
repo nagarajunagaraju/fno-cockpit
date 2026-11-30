@@ -41,6 +41,19 @@ def fetch_minutes(kite, token: int, days: int, cache: Path, progress=None) -> di
     return {k: sorted(v, key=lambda b: b["t"]) for k, v in sorted(out.items()) if len(v) >= 300}
 
 
+def idx_or(bars):
+    if not bars:
+        return None
+    o = [b for b in bars if "09:15" <= b["t"] < "09:30"]
+    return (max(b["h"] for b in o), min(b["l"] for b in o)) if len(o) >= 10 else None
+
+
+def side_of(o, px):
+    if not o or px is None:
+        return None
+    return {"BULL": px > o[0], "BEAR": px < o[1]}
+
+
 def or_pct(bars):
     o = [b for b in bars if "09:15" <= b["t"] < "09:30"]
     if len(o) < 10:
@@ -52,7 +65,8 @@ def five_min_closes(bars):
     return [b["c"] for b in bars if int(b["t"][3:]) % 5 == 4]
 
 
-def run(sensex: dict, nifty: dict | None, days: int, cfg: dict | None = None, keep_all: bool = False) -> dict:
+def run(sensex: dict, nifty: dict | None, days: int, cfg: dict | None = None, keep_all: bool = False,
+        bnf: dict | None = None) -> dict:
     dates = sorted(sensex)
     if len(dates) < 25:
         return {"ok": False, "error": f"only {len(dates)} days of Sensex minute data"}
@@ -72,15 +86,24 @@ def run(sensex: dict, nifty: dict | None, days: int, cfg: dict | None = None, ke
         seed = []
         for pd_ in dates[max(0, i - 5):i]:
             seed += five_min_closes(sensex[pd_])
-        br = Brain(levels, seed, cfg)
+        bcfg = dict(cfg or {})
+        if bcfg.get("confirm_mode"):
+            bcfg["confirm_strict"] = False      # VWAP / OI history not available: those checks are skipped
+        br = Brain(levels, seed, bcfg)
         nb = {b["t"]: b["c"] for b in (nifty or {}).get(d, [])}
+        bb = {b["t"]: b["c"] for b in (bnf or {}).get(d, [])}
+        n_or, b_or = idx_or((nifty or {}).get(d)), idx_or((bnf or {}).get(d))
         nprev = (nifty or {}).get(dates[i - 1])
         npc = nprev[-1]["c"] if nprev else None
         for b in sensex[d]:
             if b["t"] < "09:15" or b["t"] > "15:29":
                 continue
             nc = nb.get(b["t"])
-            br.on_bar(b, nifty_chg=((nc - npc) / npc * 100) if (nc and npc) else None)
+            ctx = {}
+            if b["t"] >= "09:30":
+                bc = bb.get(b["t"])
+                ctx = {"nifty_or": side_of(n_or, nc), "bnf_or": side_of(b_or, bc), "vwap": None, "oi_flow": None}
+            br.on_bar(b, nifty_chg=((nc - npc) / npc * 100) if (nc and npc) else None, ctx=ctx)
         for tr in br.trades:
             if "exit" not in tr:   # still open at data end: close at last price
                 last = sensex[d][-1]["c"]
@@ -97,7 +120,7 @@ def run(sensex: dict, nifty: dict | None, days: int, cfg: dict | None = None, ke
             "by_month": by_month(trades), "by_side": {s: stats([t for t in trades if t["side"] == s]) for s in ("BULL", "BEAR")},
             "trades": trades[-60:], "no_trade_days": sum(1 for r in day_rows if r["trades"] == 0),
             "notes": ["Result Sensex points lo R ga (1R = SL distance). Option P&L veru untundi (premium, theta, IV).",
-                      "Option OI levels, VIX history ledu kabatti backtest lo vaadaledu (live lo vaadutundi).",
+                      "Option OI, NIFTY futures VWAP, VIX history ledu kabatti aa checks backtest lo skip (live lo compulsory).",
                       "Entry = trigger 5-min candle close; SL/target 1-min high/low tho check. Same minute lo rendu aithe SL first.",
                       "Gata performance future guarantee kaadu."]}
 

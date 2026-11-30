@@ -30,7 +30,14 @@ DEFAULTS = {
     "or_narrow_ratio": 0.0,   # >0: trade only if today's opening range <= ratio x avg of last 10 days
     "max_losses_day": 1,
     "week_loss_cap_r": 0.0,   # >0: stop for the week after this many R lost (live + backtest)
+    # "confirmed trade" mode: 7 checks must all pass
+    "confirm_mode": False,
+    "confirm_strict": True,   # a check whose data is missing counts as NOT passed (live). Backtest sets False.
 }
+
+CONFIRM_PRESET = {"require_pd_break": True, "min_room_r": 2.0, "exit_mode": "trail", "partial_frac": 0.0,
+                  "be_at_r": 1.0, "time_stop_min": 0, "max_trades": 2, "max_losses_day": 1, "trail_bars": 3,
+                  "week_loss_cap_r": 3.0}
 
 
 def hm(t: str) -> int:
@@ -46,7 +53,9 @@ class Brain:
     def __init__(self, levels: dict, ema_seed: list[float], cfg: dict | None = None, oi_levels: dict | None = None):
         """levels: pdh, pdl, pdc (previous day high/low/close) - pivots are derived here.
         ema_seed: previous sessions' 5-min closes (oldest first) so EMA20 is ready at the open."""
-        self.cfg = {**DEFAULTS, **(cfg or {})}
+        user = cfg or {}
+        self.cfg = {**DEFAULTS, **(CONFIRM_PRESET if user.get("confirm_mode") else {}), **user}
+        self.ctx: dict = {}
         self.lv = dict(levels)
         p = (levels["pdh"] + levels["pdl"] + levels["pdc"]) / 3
         rng = levels["pdh"] - levels["pdl"]
@@ -109,9 +118,13 @@ class Brain:
 
     # ------------------------------------------------------------------ main entry
     def on_bar(self, b: dict, nifty_chg: float | None = None, vix_chg: float | None = None,
-               oi_levels: dict | None = None) -> list[dict]:
-        """b = {"t": "HH:MM", "o", "h", "l", "c"} one completed 1-minute bar."""
+               oi_levels: dict | None = None, ctx: dict | None = None) -> list[dict]:
+        """b = {"t": "HH:MM", "o", "h", "l", "c"} one completed 1-minute bar.
+        ctx (confirm mode): {"nifty_or": {"BULL": bool, "BEAR": bool}, "bnf_or": {...}, "vwap": "ABOVE"/"BELOW",
+                             "oi_flow": {"BULL": bool, "BEAR": bool}, "oi_text": str}"""
         n0 = len(self.events)
+        if ctx is not None:
+            self.ctx = ctx
         if oi_levels:
             self.oi = oi_levels
         self.nifty_chg, self.vix_chg = nifty_chg, vix_chg
@@ -246,6 +259,14 @@ class Brain:
                             msgs.append(("WAIT", f"{'CE' if up else 'PE'} trigger vachindi kani skip: {why}.", False))
                             self.state[side] = "IDLE"
                             continue
+                        if cfg["confirm_mode"]:
+                            cl = self.checklist(side, bar)
+                            bad = [x for x in cl if x["ok"] is False or (x["ok"] is None and cfg["confirm_strict"])]
+                            if bad:
+                                msgs.append(("WAIT", f"{'CE' if up else 'PE'} setup {7 - len(bad)}/7 matrame - NOT CONFIRMED. "
+                                             f"Fail: " + "; ".join(f"{x['name']} ({x['detail']})" for x in bad) + ". Skip.", True))
+                                self.state[side] = "IDLE"
+                                continue
                         self._signal(bar, side)
                         self.state[side] = "IDLE"
                         continue
@@ -253,6 +274,47 @@ class Brain:
             self._ev(bar["t"], kind, text, imp)
         if not msgs and self.trade is None:
             self._status(bar, done_day, in_window)
+
+    def checklist(self, side: str, bar: dict | None = None) -> list[dict]:
+        """The 7 confirmations for CE (BULL) or PE (BEAR) at the current moment."""
+        up = side == "BULL"
+        cx = self.ctx or {}
+        c = (bar or {}).get("c", self.last)
+        L = []
+
+        def add(name, ok, detail):
+            L.append({"name": name, "ok": ok, "detail": detail})
+        lvl = self.lv["pdh"] if up else self.lv["pdl"]
+        last5 = self.bars5[-1]["c"] if self.bars5 else None
+        add("Structure", None if last5 is None else (last5 > lvl if up else last5 < lvl),
+            f"5-min close {fmt(last5) if last5 else '-'} vs ninnati {'high' if up else 'low'} {fmt(lvl)}")
+        n, bn = (cx.get("nifty_or") or {}).get(side), (cx.get("bnf_or") or {}).get(side)
+        add("NIFTY + BANKNIFTY", None if n is None or bn is None else (n and bn),
+            f"NIFTY {'✓' if n else '✗' if n is False else '?'} BANKNIFTY {'✓' if bn else '✗' if bn is False else '?'} opening range {'paina' if up else 'kinda'}")
+        v = cx.get("vwap")
+        add("NIFTY fut VWAP", None if v is None else (v == ("ABOVE" if up else "BELOW")), f"NIFTY futures {v or 'data ledu'} VWAP")
+        o = (cx.get("oi_flow") or {}).get(side)
+        add("Option OI", o, cx.get("oi_text") or "OI data ledu")
+        st = self.state[side]
+        add("Retest hold", st == "PULLBACK", {"IDLE": "break inka ledu", "BROKEN": "retest kosam wait",
+                                              "PULLBACK": "retest hold ✓"}.get(st, st))
+        if c and self.ema:
+            res, sup = self.nearest(c)
+            block = res if up else sup
+            ext = self.pb_ext[side]
+            risk = abs(c - ext) if ext else c * self.cfg["min_sl_pct"] / 100
+            risk = max(risk, c * self.cfg["min_sl_pct"] / 100)
+            room = abs(block[1] - c) / risk if block else 99
+            add("Room 2R", room >= self.cfg["min_room_r"], f"next {'resistance' if up else 'support'} "
+                f"{(block[0] + ' ' + fmt(block[1])) if block else 'ledu'} = {room:.1f}R")
+        else:
+            add("Room 2R", None, "data ledu")
+        t = hm(bar["t"]) if bar else (hm(self.bars1[-1]["t"]) if self.bars1 else 0)
+        in_w = hm(self.cfg["first_entry"]) <= t <= hm(self.cfg["last_entry"])
+        vix_bad = self.vix_chg is not None and self.vix_chg >= self.cfg["vix_spike_pct"]
+        add("Time + VIX", in_w and not vix_bad, ("09:45-13:30 ✓" if in_w else "entry time kaadu")
+            + (f", VIX {self.vix_chg:+.1f}%" if self.vix_chg is not None else ""))
+        return L
 
     def _status(self, bar, done_day, in_window):
         c = bar["c"]
@@ -418,4 +480,6 @@ class Brain:
                 "ema20_5m": round(self.ema, 2) if self.ema else None, "bias": self.bias(),
                 "resistance": res, "support": sup, "levels": [{"name": n, "value": round(v, 2)} for n, v in ladder],
                 "state": self.state, "trades_today": len(self.trades), "losses": self.losses,
-                "open_trade": self.trade, "nifty_chg": self.nifty_chg, "vix_chg": self.vix_chg}
+                "open_trade": self.trade, "nifty_chg": self.nifty_chg, "vix_chg": self.vix_chg,
+                "confirm_mode": self.cfg["confirm_mode"],
+                "checklist": {"BULL": self.checklist("BULL"), "BEAR": self.checklist("BEAR")} if self.bars1 else None}

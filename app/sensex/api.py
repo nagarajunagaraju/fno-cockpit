@@ -51,13 +51,15 @@ def backtest_run(p: BT):
         JOB.update(running=True, error=None, stage="starting")
         try:
             kite = src.kite
-            q = kite.quote(["BSE:SENSEX", "NSE:NIFTY 50"])
+            q = kite.quote(["BSE:SENSEX", "NSE:NIFTY 50", "NSE:NIFTY BANK"])
             cache = store.DATA / "cache" / "sensex"
             sx = bt.fetch_minutes(kite, q["BSE:SENSEX"]["instrument_token"], days, cache, lambda s: JOB.update(stage=s))
             nf = bt.fetch_minutes(kite, q["NSE:NIFTY 50"]["instrument_token"], days, cache, lambda s: JOB.update(stage=s))
+            bn = bt.fetch_minutes(kite, q["NSE:NIFTY BANK"]["instrument_token"], days, cache, lambda s: JOB.update(stage=s))
             JOB["stage"] = "replaying"
-            res = bt.run(sx, nf, days, store.kv_get("sensex_rules"))
-            res["rules"] = store.kv_get("sensex_rules") or "default"
+            from .live import rules
+            res = bt.run(sx, nf, days, rules(), bnf=bn)
+            res["rules"] = rules()
             res["created_at"] = dt.datetime.now(IST).isoformat(timespec="seconds")
             store.kv_set("sensex_backtest", res)
             JOB["stage"] = "done"
@@ -121,7 +123,7 @@ class Rules(BaseModel):
     rules: dict | None = None     # None = back to the original rules
 
 
-ALLOWED = {"t1_r", "t2_r", "t1_exit_frac", "sl_mult", "max_trades", "time_stop_min", "require_pd_break",
+ALLOWED = {"confirm_mode", "t1_r", "t2_r", "t1_exit_frac", "sl_mult", "max_trades", "time_stop_min", "require_pd_break",
            "exit_mode", "week_loss_cap_r", "or_narrow_ratio", "trail_bars", "max_losses_day", "partial_frac",
            "be_at_r", "partial_r"}
 

@@ -14,7 +14,12 @@ from .brain import Brain, fmt, hm
 
 log = logging.getLogger("cockpit.sensex")
 IST = dt.timezone(dt.timedelta(hours=5, minutes=30))
-SPOT, NIFTY, VIX = "BSE:SENSEX", "NSE:NIFTY 50", "NSE:INDIA VIX"
+SPOT, NIFTY, VIX, BNF = "BSE:SENSEX", "NSE:NIFTY 50", "NSE:INDIA VIX", "NSE:NIFTY BANK"
+DEFAULT_RULES = {"confirm_mode": True}
+
+
+def rules():
+    return store.kv_get("sensex_rules") or DEFAULT_RULES
 
 
 def ist_now():
@@ -35,6 +40,10 @@ class SensexLive:
         self.prev_close: dict = {}
         self.lock = threading.Lock()
         self._fails = 0
+        self.fut = None            # "NFO:NIFTY..FUT" (its average_price = today's VWAP)
+        self.idx_or: dict = {}     # {NIFTY: (hi, lo), BNF: (hi, lo)}
+        self.oi_base: dict | None = None
+        self.ctx: dict = {}
 
     def start(self):
         threading.Thread(target=self._loop, daemon=True, name="sensex").start()
@@ -73,7 +82,7 @@ class SensexLive:
     # ------------------------------------------------------------------ day setup
     def _init_day(self, kite, now):
         self.status["stage"] = "loading Sensex levels"
-        q = kite.quote([SPOT, NIFTY, VIX])
+        q = kite.quote([SPOT, NIFTY, VIX, BNF])
         self.tokens = {k: v["instrument_token"] for k, v in q.items()}
         self.prev_close = {k: (v.get("ohlc") or {}).get("close") for k, v in q.items()}
         today = now.date()
@@ -119,11 +128,15 @@ class SensexLive:
                                                 now.replace(tzinfo=None), "minute")}
             npc = self.prev_close.get(NIFTY)
             done = [c for c in bars if c["date"].strftime("%H:%M") < now.strftime("%H:%M")]
+            if now.strftime("%H:%M") >= "09:30":
+                self._load_idx_or(kite, now)
             for c in done:
                 tt = c["date"].strftime("%H:%M")
                 nc = nb.get(tt)
+                rctx = {"nifty_or": self._or_side(NIFTY, nc), "bnf_or": None, "vwap": None, "oi_flow": None,
+                        "oi_text": "replay - OI history ledu"} if tt >= "09:30" else {}
                 for e in self.brain.on_bar({"t": tt, "o": c["open"], "h": c["high"], "l": c["low"], "c": c["close"]},
-                                           nifty_chg=(nc - npc) / npc * 100 if nc and npc else None):
+                                           nifty_chg=(nc - npc) / npc * 100 if nc and npc else None, ctx=rctx):
                     e["replayed"] = True
                     self._add(e, notify=False)
             if done:
@@ -134,8 +147,9 @@ class SensexLive:
     def _load_chain(self, kite, today):
         ins = [i for i in kite.instruments("BFO") if i.get("name") == "SENSEX" and i["instrument_type"] in ("CE", "PE")]
         exps = sorted({i["expiry"] for i in ins if i["expiry"] >= today})
-        if self.cfg().get("sensex_avoid_expiry_day", True):
-            exps = [e for e in exps if e > today] or exps
+        # never this week's expiry: take the first expiry after this Sunday (Monday-Friday all use next week's)
+        week_end = today + dt.timedelta(days=6 - today.weekday())
+        exps = [e for e in exps if e > week_end] or [e for e in exps if e > today] or exps
         if not exps:
             self.chain = {}
             return
@@ -167,7 +181,7 @@ class SensexLive:
         last_spot = (self.quotes.get(SPOT) or {}).get("last_price") or self.prev_close.get(SPOT)
         opts = self._window(last_spot) if last_spot else []
         open_ts = [r["plan"]["tradingsymbol"] for r in self.manager.open_signals() if r["symbol"] == "SENSEX"]
-        keys = [SPOT, NIFTY, VIX] + [f"BFO:{t}" for t in dict.fromkeys(opts + open_ts)]
+        keys = [SPOT, NIFTY, VIX, BNF] + ([self.fut] if self.fut else []) + [f"BFO:{t}" for t in dict.fromkeys(opts + open_ts)]
         q = kite.quote(keys)
         self.quotes = q
         sp = q.get(SPOT) or {}
@@ -176,6 +190,11 @@ class SensexLive:
         if not ltp:
             return
         hhmm = now.strftime("%H:%M")
+        if hhmm >= "09:30" and not self.idx_or:
+            self._load_idx_or(kite, now)
+        if hhmm >= "09:30" and self.oi_base is None:
+            self.oi_base = self._oi_map()
+        self.ctx = self._make_ctx(ltp)
         # minute boundary: finalise the previous minute with Kite's exact 1-min candle
         if self.cur and self.cur["t"] != hhmm and hhmm >= "09:16":
             self._finish_minute(kite, self.cur["t"], now)
@@ -191,6 +210,53 @@ class SensexLive:
         pc = self.prev_close.get(key)
         lp = q.get("last_price")
         return round((lp - pc) / pc * 100, 2) if lp and pc else None
+
+    # ------------------------------------------------------------------ confirmations
+    def _load_idx_or(self, kite, now):
+        """Opening range (09:15-09:29) of NIFTY and BANKNIFTY from Kite 1-min candles."""
+        a = now.replace(hour=9, minute=15, second=0, microsecond=0, tzinfo=None)
+        for key in (NIFTY, BNF):
+            tok = self.tokens.get(key)
+            if not tok:
+                continue
+            cs = [c for c in kite.historical_data(tok, a, a + dt.timedelta(minutes=15), "minute")
+                  if c["date"].strftime("%H:%M") < "09:30"]
+            if len(cs) >= 10:
+                self.idx_or[key] = (max(c["high"] for c in cs), min(c["low"] for c in cs))
+
+    def _or_side(self, key, px):
+        o = self.idx_or.get(key)
+        if not o or px is None:
+            return None
+        return {"BULL": px > o[0], "BEAR": px < o[1]}
+
+    def _oi_map(self):
+        out = {}
+        for k, v in self.quotes.items():
+            key = self.chain.get("by_ts", {}).get(k[4:]) if k.startswith("BFO:") else None
+            if key and v.get("oi") is not None:
+                out[key] = v["oi"]
+        return out
+
+    def _make_ctx(self, spot):
+        q = self.quotes
+        ctx = {"nifty_or": self._or_side(NIFTY, (q.get(NIFTY) or {}).get("last_price")),
+               "bnf_or": self._or_side(BNF, (q.get(BNF) or {}).get("last_price"))}
+        f = q.get(self.fut) or {} if self.fut else {}
+        lp, vw = f.get("last_price"), f.get("average_price")
+        ctx["vwap"] = None if not lp or not vw else ("ABOVE" if lp > vw else "BELOW")
+        ctx["oi_flow"], ctx["oi_text"] = None, "09:30 tarvata OI change start avutundi"
+        if self.oi_base and spot and self.chain:
+            now_oi = self._oi_map()
+            st = self.chain["step"]
+            band = 5 * st
+            d_pe = sum(now_oi[k] - self.oi_base.get(k, now_oi[k]) for k in now_oi
+                       if k[1] == "PE" and spot - band <= k[0] <= spot)
+            d_ce = sum(now_oi[k] - self.oi_base.get(k, now_oi[k]) for k in now_oi
+                       if k[1] == "CE" and spot <= k[0] <= spot + band)
+            ctx["oi_flow"] = {"BULL": d_pe > 0 and d_pe > d_ce, "BEAR": d_ce > 0 and d_ce > d_pe}
+            ctx["oi_text"] = (f"09:30 nunchi: kinda PE OI {d_pe:+,} (support writers), paina CE OI {d_ce:+,} (resistance writers)")
+        return ctx
 
     def _oi_levels(self, spot):
         ce, pe = {}, {}
@@ -218,7 +284,8 @@ class SensexLive:
             return
         spot = bar["c"]
         with self.lock:
-            evs = self.brain.on_bar(bar, nifty_chg=self._chg(NIFTY), vix_chg=self._chg(VIX), oi_levels=self._oi_levels(spot))
+            evs = self.brain.on_bar(bar, nifty_chg=self._chg(NIFTY), vix_chg=self._chg(VIX), oi_levels=self._oi_levels(spot),
+                                    ctx=self._make_ctx(spot))
         for e in evs:
             if e["kind"] == "EXIT" and e.get("result_r") is not None:
                 wk = list(now.date().isocalendar()[:2])
@@ -351,5 +418,6 @@ class SensexLive:
         live = {"ltp": sp.get("last_price"), "chg_pct": self._chg(SPOT), "nifty_chg": self._chg(NIFTY),
                 "vix": (self.quotes.get(VIX) or {}).get("last_price"), "vix_chg": self._chg(VIX)}
         oi = self._oi_levels(sp["last_price"]) if sp.get("last_price") and self.chain else {}
-        return {"status": self.status, "day": self.day, "live": live, "brain": snap, "oi": oi,
+        return {"status": self.status, "day": self.day, "live": live, "brain": snap, "oi": oi, "ctx": self.ctx,
+                "rules": rules(),
                 "expiry": self.chain.get("expiry"), "lot": self.chain.get("lot"), "commentary": comm[-300:]}

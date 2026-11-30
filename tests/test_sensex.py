@@ -133,6 +133,10 @@ class FakeKite:
                 out[k] = {"instrument_token": 265, "last_price": 80120.0, "ohlc": {"close": 80000.0}}
             elif k == "NSE:NIFTY 50":
                 out[k] = {"instrument_token": 256265, "last_price": 24600.0, "ohlc": {"close": 24500.0}}
+            elif k == "NSE:NIFTY BANK":
+                out[k] = {"instrument_token": 260105, "last_price": 55500.0, "ohlc": {"close": 55300.0}}
+            elif k.startswith("NFO:"):
+                out[k] = {"last_price": 24650.0, "average_price": 24600.0}
             elif k == "NSE:INDIA VIX":
                 out[k] = {"instrument_token": 264969, "last_price": 13.0, "ohlc": {"close": 13.2}}
             else:
@@ -154,10 +158,12 @@ class FakeKite:
         return []
 
     def instruments(self, ex):
+        if ex == "NFO":
+            return [{"name": "NIFTY", "instrument_type": "FUT", "expiry": dt.date(2026, 12, 29), "tradingsymbol": "NIFTY26DECFUT"}]
         out = []
         for k in range(79000, 81300, 100):
             for typ in ("CE", "PE"):
-                for exp in (dt.date(2026, 11, 26), dt.date(2026, 12, 3)):
+                for exp in (dt.date(2026, 11, 26), dt.date(2026, 12, 3), dt.date(2026, 12, 10)):
                     out.append({"name": "SENSEX", "instrument_type": typ, "expiry": exp, "strike": k,
                                 "tradingsymbol": f"SENSEX{exp:%y%m%d}{k}{typ}", "lot_size": 20})
         return out
@@ -280,3 +286,40 @@ def test_quick_runner_mode():
         evs += br.on_bar(b, nifty_chg=0.4)
     ex = [e for e in evs if e["kind"] == "EXIT"]
     assert ex and ex[0]["result_r"] > 0.42      # 70% booked at 0.6R + runner
+
+
+def test_confirm_mode_needs_all_checks():
+    cfg = {"confirm_mode": True}
+    good = {"nifty_or": {"BULL": True, "BEAR": False}, "bnf_or": {"BULL": True, "BEAR": False}, "vwap": "ABOVE",
+            "oi_flow": {"BULL": True, "BEAR": False}, "oi_text": "ok"}
+    # bull day crossing ninnati high 80600 with retest
+    pts = [("09:15", 80450), ("09:22", 80550), ("09:29", 80480), ("09:30", 80500), ("09:40", 80680),
+           ("09:44", 80700), ("09:50", 80615), ("09:55", 80625), ("10:00", 80700), ("11:00", 81200), ("15:30", 81100)]
+    lv = dict(LV, pdh=80600.0)
+    br = Brain(lv, [80400.0] * 60, cfg)
+    evs = []
+    for b in path_bars(pts):
+        evs += br.on_bar(b, nifty_chg=0.4, ctx=good if b["t"] >= "09:30" else {})
+    assert any(e["kind"] == "SIGNAL" for e in evs)
+    ex = [e for e in evs if e["kind"] == "EXIT"]
+    assert ex and ex[0]["result_r"] > 1.0                 # no quick target: trailing runner
+    # same day, OI not confirming -> NOT CONFIRMED, no signal
+    bad = dict(good, oi_flow={"BULL": False, "BEAR": False})
+    br2 = Brain(lv, [80400.0] * 60, cfg)
+    ev2 = []
+    for b in path_bars(pts):
+        ev2 += br2.on_bar(b, nifty_chg=0.4, ctx=bad if b["t"] >= "09:30" else {})
+    assert not any(e["kind"] == "SIGNAL" for e in ev2)
+    assert any("NOT CONFIRMED" in e["text"] and "Option OI" in e["text"] for e in ev2)
+    cl = br2.snapshot()["checklist"]["BULL"]
+    assert len(cl) == 7 and {c["name"] for c in cl} >= {"Structure", "Option OI", "Room 2R"}
+
+
+def test_next_week_expiry_on_any_weekday():
+    from app.engine.config import merged
+    from app.sensex.live import SensexLive
+    lv = SensexLive(FakeSrc(), FakeManager(), lambda: merged({}))
+    lv._load_chain(lv.src.kite, dt.date(2026, 11, 30))     # Monday: this week's 3 Dec skipped
+    assert lv.chain["expiry"] == "2026-12-10"
+    lv._load_chain(lv.src.kite, dt.date(2026, 12, 3))      # Thursday (expiry day): next week too
+    assert lv.chain["expiry"] == "2026-12-10"
