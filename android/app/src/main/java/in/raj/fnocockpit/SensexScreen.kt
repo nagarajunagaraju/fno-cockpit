@@ -18,7 +18,7 @@ import org.json.JSONObject
 
 private fun kindColor(k: String): Color = when (k) {
     "SIGNAL", "PLAN" -> Acc
-    "T1", "EXIT" -> Up
+    "T1", "EXIT", "TRAIL" -> Up
     "SETUP" -> Color(0xFF7FB3FF)
     "WAIT" -> Warn
     "LEVEL" -> Color(0xFFC792EA)
@@ -162,6 +162,14 @@ fun SensexBacktestCard(api: Api) {
 
 private fun rulesText(r: JSONObject?): String {
     if (r == null) return "—"
+    if (r.optString("exit_mode") == "trail") {
+        val pf = r.dbl("partial_frac") ?: 0.0
+        return (if (pf > 0) "Book ${(pf * 100).toInt()}% at +${n(r.dbl("partial_r"), 2)}R" else "No partial") +
+            ", SL cost at +${n(r.dbl("be_at_r") ?: 1.0, 2)}R, runner trailing · SL x${n(r.dbl("sl_mult") ?: 1.0, 1)}" +
+            (if ((r.dbl("or_narrow_ratio") ?: 0.0) > 0) " · narrow range days" else "") +
+            (if (r.optBoolean("require_pd_break")) " · ninnati H/L break" else "") +
+            " · max ${r.optInt("max_losses_day", 1)} loss/day"
+    }
     val full = (r.dbl("t1_exit_frac") ?: 0.5) >= 1.0
     return "SL x${n(r.dbl("sl_mult"), 1)} · target ${n(r.dbl("t1_r"), 2)}R" + (if (full) " full exit" else " half, T2 ${n(r.dbl("t2_r"), 1)}R") +
         " · ${r.optInt("max_trades")}/day" + (if (r.optInt("time_stop_min") > 0) " · time stop ${r.optInt("time_stop_min")}m" else "") +
@@ -186,30 +194,36 @@ private fun LabRow(title: String, row: JSONObject?, highlight: Color = Color.Uns
 fun StrategyLabCard(api: Api) {
     val scope = rememberCoroutineScope()
     var msg by remember { mutableStateOf<String?>(null) }
+    var mode by remember { mutableStateOf("quick") }
     val (d, err) = poll(5000) { api.obj("/api/sensex/lab") }
     val job = d?.optJSONObject("job")
     val running = job?.optBoolean("running") == true
+    val names = listOf("quick" to "70% Win plan", "trend" to "Small loss Big win", "winrate" to "Old grid")
     Card(border = Acc) {
-        Text("Strategy Lab (high win rate + profit)", fontWeight = FontWeight.SemiBold)
-        Text("192 rule combinations: first 80 days lo select, last 40 days lo verify. Charges ~0.07R/trade teesesi.", color = Mut, fontSize = 11.sp)
+        Text("Strategy Lab", fontWeight = FontWeight.SemiBold)
+        Text("First 80 days lo rules select, last 40 days lo verify. Charges ~0.07R/trade teesesi.", color = Mut, fontSize = 11.sp)
+        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            names.forEach { (k, label) -> FilterChip(selected = mode == k, onClick = { mode = k }, label = { Text(label, fontSize = 12.sp) }) }
+        }
         ErrorText(err ?: msg ?: job?.str("error"))
-        Button(enabled = !running, onClick = { scope.launch { msg = try { api.post("/api/sensex/lab", JSONObject()); "Started (2-5 min)" } catch (e: Exception) { e.message } } }) {
-            Text(if (running) "Running: ${job?.optString("stage")}" else "Run Strategy Lab")
+        Button(enabled = !running, onClick = { scope.launch { msg = try { api.post("/api/sensex/lab", JSONObject().put("mode", mode)); "Started (3-8 min)" } catch (e: Exception) { e.message } } }) {
+            Text(if (running) "Running: ${job?.optString("stage")}" else "Run: ${names.first { it.first == mode }.second}")
         }
         Text("Live rules ippudu: " + (d?.optJSONObject("applied_rules")?.let { rulesText(it) } ?: "original"), fontSize = 12.sp)
-        val r = d?.optJSONObject("result") ?: return@Card
+        val r = d?.optJSONObject("results")?.optJSONObject(mode) ?: return@Card
         if (!r.optBoolean("ok")) { Text(r.optString("error"), color = Warn); return@Card }
         val v = r.optJSONObject("verdict") ?: JSONObject()
         val found = v.optString("label") == "FOUND"
         Pill(v.optString("label"), if (found) Up else Dn)
         Text(v.optString("text"), fontSize = 13.sp)
-        Text("Test period from ${r.optString("test_from")}", color = Mut, fontSize = 11.sp)
+        Text("${r.optInt("combos")} combinations · test period from ${r.optString("test_from")} · ${r.optString("created_at").take(16)}", color = Mut, fontSize = 11.sp)
         LabRow("✅ Pass ayina best rule", r.optJSONObject("winner"), Up)
         LabRow("Ippati rules (original)", r.optJSONObject("current_rules"))
         LabRow("Low SL + High target", r.optJSONObject("low_sl_high_target"))
-        LabRow("Highest win rate (profit kaadu choodu)", r.optJSONObject("highest_win_rate"), Warn)
+        LabRow("Highest win rate (profit kuda choodu)", r.optJSONObject("highest_win_rate"), Warn)
+        LabRow("Train lo best (test chudu)", r.optJSONObject("best_train_only"), Warn)
         r.optJSONObject("winner")?.optJSONObject("rules")?.let { w ->
-            Button(onClick = { scope.launch { msg = try { api.post("/api/sensex/rules", JSONObject().put("rules", w)); "Applied - repu morning nunchi live" } catch (e: Exception) { e.message } } }) {
+            Button(onClick = { scope.launch { msg = try { api.post("/api/sensex/rules", JSONObject().put("rules", w)); "Applied - next market day nunchi live" } catch (e: Exception) { e.message } } }) {
                 Text("Ee rule live lo pettu")
             }
         }

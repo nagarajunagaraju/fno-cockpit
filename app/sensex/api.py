@@ -75,11 +75,17 @@ LAB = {"running": False, "stage": None, "error": None}
 
 @router.get("/lab")
 def lab_get():
-    return {"job": LAB, "result": store.kv_get("sensex_lab"), "applied_rules": store.kv_get("sensex_rules")}
+    return {"job": LAB, "result": store.kv_get("sensex_lab"), "results": store.kv_get("sensex_labs") or {},
+            "applied_rules": store.kv_get("sensex_rules")}
+
+
+class LabReq(BaseModel):
+    mode: str = "trend"     # "trend" = small loss big win, "winrate" = old grid
 
 
 @router.post("/lab")
-def lab_run():
+def lab_run(req: LabReq | None = None):
+    mode = (req.mode if req else "trend")
     if LAB["running"] or JOB["running"]:
         raise HTTPException(409, "already running")
     src = CTX["src"]
@@ -94,8 +100,12 @@ def lab_run():
             cache = store.DATA / "cache" / "sensex"
             sx = bt.fetch_minutes(kite, q["BSE:SENSEX"]["instrument_token"], 120, cache, lambda s: LAB.update(stage=s))
             nf = bt.fetch_minutes(kite, q["NSE:NIFTY 50"]["instrument_token"], 120, cache, lambda s: LAB.update(stage=s))
-            res = bt.lab(sx, nf, 120, 40, lambda s: LAB.update(stage=s))
+            fn = {"trend": bt.lab_trend, "quick": bt.lab_quick}.get(mode, bt.lab)
+            res = fn(sx, nf, 120, 40, lambda s: LAB.update(stage=s))
             res["created_at"] = dt.datetime.now(IST).isoformat(timespec="seconds")
+            allr = store.kv_get("sensex_labs") or {}
+            allr[mode] = res
+            store.kv_set("sensex_labs", allr)
             store.kv_set("sensex_lab", res)
             LAB["stage"] = "done"
         except Exception as e:
@@ -111,7 +121,9 @@ class Rules(BaseModel):
     rules: dict | None = None     # None = back to the original rules
 
 
-ALLOWED = {"t1_r", "t2_r", "t1_exit_frac", "sl_mult", "max_trades", "time_stop_min", "require_pd_break"}
+ALLOWED = {"t1_r", "t2_r", "t1_exit_frac", "sl_mult", "max_trades", "time_stop_min", "require_pd_break",
+           "exit_mode", "week_loss_cap_r", "or_narrow_ratio", "trail_bars", "max_losses_day", "partial_frac",
+           "be_at_r", "partial_r"}
 
 
 @router.post("/rules")

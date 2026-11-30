@@ -149,7 +149,8 @@ class FakeKite:
         if interval == "day":
             return [{"date": dt.datetime(2026, 11, 25), "open": 79900, "high": 80600, "low": 79800, "close": 80000, "volume": 0}]
         if interval == "5minute":
-            return [{"date": base + dt.timedelta(minutes=5 * i), "close": 79950.0} for i in range(60)]
+            return [{"date": base + dt.timedelta(minutes=5 * i), "open": 79950.0, "high": 79990.0, "low": 79910.0,
+                     "close": 79950.0} for i in range(60)]
         return []
 
     def instruments(self, ex):
@@ -226,3 +227,56 @@ def test_lab_rules_variants():
     for b in path_bars(BULL_DAY):
         evs2 += br2.on_bar(b, nifty_chg=0.4)
     assert not any(e["kind"] == "SIGNAL" for e in evs2)
+
+
+def test_trail_mode_lets_winner_run():
+    cfg = {"exit_mode": "trail", "time_stop_min": 0, "trail_bars": 2, "partial_frac": 0.33}
+    br = Brain(LV, [79900.0] * 60, cfg)
+    evs = []
+    for b in path_bars(BULL_DAY):
+        evs += br.on_bar(b, nifty_chg=0.4)
+    ex = [e for e in evs if e["kind"] == "EXIT"]
+    assert ex and ex[0]["result_r"] > 1.0          # trend day: more than the old fixed T1
+    assert any(e["kind"] == "TRAIL" for e in evs)
+    # losing day: loss limited to 1R
+    pts = [("09:15", 80050), ("09:22", 80150), ("09:29", 80060), ("09:30", 80100), ("09:40", 80230),
+           ("09:44", 80250), ("09:50", 80165), ("09:55", 80175), ("10:00", 80240), ("10:10", 80050), ("15:30", 80000)]
+    br2 = Brain(LV, [79900.0] * 60, cfg)
+    ev2 = []
+    for b in path_bars(pts):
+        ev2 += br2.on_bar(b, nifty_chg=0.4)
+    assert [e["result_r"] for e in ev2 if e["kind"] == "EXIT"] == [-1.0]
+
+
+def test_week_cap_and_lab_trend_runs():
+    br = Brain(dict(LV, week_r=-3.5), [79900.0] * 60, {"week_loss_cap_r": 3.0})
+    evs = []
+    for b in path_bars(BULL_DAY):
+        evs += br.on_bar(b, nifty_chg=0.4)
+    assert not any(e["kind"] == "SIGNAL" for e in evs)
+    rnd = random.Random(5)
+    sx, nf, d, px = {}, {}, dt.date(2026, 6, 1), 80000.0
+    for i in range(70):
+        while d.weekday() >= 5:
+            d += dt.timedelta(days=1)
+        drift = rnd.choice([-1, 1]) * rnd.uniform(0, 0.6)
+        bars, nb = [], []
+        for t in mins():
+            o = px
+            px *= 1 + rnd.gauss(drift / 375 / 100, 0.0006)
+            bars.append({"t": t, "o": o, "h": max(o, px) + 5, "l": min(o, px) - 5, "c": px})
+            nb.append({"t": t, "o": 1, "h": 1, "l": 1, "c": px / 3.2})
+        sx[d.isoformat()], nf[d.isoformat()] = bars, nb
+        d += dt.timedelta(days=1)
+    res = bt.lab_trend(sx, nf, 60, 20)
+    assert res["ok"] and res["combos"] == 96 and res["verdict"]["label"] in ("FOUND", "NOT FOUND")
+
+
+def test_quick_runner_mode():
+    cfg = {"exit_mode": "trail", "time_stop_min": 0, "partial_r": 0.6, "partial_frac": 0.7, "be_at_r": 0.6}
+    br = Brain(LV, [79900.0] * 60, cfg)
+    evs = []
+    for b in path_bars(BULL_DAY):
+        evs += br.on_bar(b, nifty_chg=0.4)
+    ex = [e for e in evs if e["kind"] == "EXIT"]
+    assert ex and ex[0]["result_r"] > 0.42      # 70% booked at 0.6R + runner

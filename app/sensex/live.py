@@ -83,8 +83,19 @@ class SensexLive:
             raise RuntimeError("no Sensex daily history from Kite")
         p = daily[-1]
         levels = {"pdh": p["high"], "pdl": p["low"], "pdc": p["close"]}
-        five = kite.historical_data(tok, today - dt.timedelta(days=8), today - dt.timedelta(days=1), "5minute")
+        five = kite.historical_data(tok, today - dt.timedelta(days=16), today - dt.timedelta(days=1), "5minute")
         seed = [c["close"] for c in five]
+        by_day: dict = {}
+        for c in five:   # opening range (09:15-09:30) of each previous day
+            if c["date"].strftime("%H:%M") < "09:30":
+                by_day.setdefault(c["date"].date(), []).append(c)
+        ors = [(max(x["high"] for x in v) - min(x["low"] for x in v)) / v[-1]["close"] * 100
+               for _, v in sorted(by_day.items()) if len(v) == 3][-10:]
+        if ors:
+            levels["avg_or_pct"] = sum(ors) / len(ors)
+        wk = today.isocalendar()[:2]
+        wr = store.kv_get("sensex_week") or {}
+        levels["week_r"] = wr.get("r", 0.0) if wr.get("week") == list(wk) else 0.0
         self._load_chain(kite, today)
         with self.lock:
             self.brain = Brain(levels, seed, store.kv_get("sensex_rules"))
@@ -209,6 +220,11 @@ class SensexLive:
         with self.lock:
             evs = self.brain.on_bar(bar, nifty_chg=self._chg(NIFTY), vix_chg=self._chg(VIX), oi_levels=self._oi_levels(spot))
         for e in evs:
+            if e["kind"] == "EXIT" and e.get("result_r") is not None:
+                wk = list(now.date().isocalendar()[:2])
+                wr = store.kv_get("sensex_week") or {}
+                r0 = wr.get("r", 0.0) if wr.get("week") == wk else 0.0
+                store.kv_set("sensex_week", {"week": wk, "r": round(r0 + e["result_r"], 2)})
             self._add(e)
             if e["kind"] == "SIGNAL":
                 self._make_signal(e, now)

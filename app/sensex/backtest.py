@@ -41,6 +41,13 @@ def fetch_minutes(kite, token: int, days: int, cache: Path, progress=None) -> di
     return {k: sorted(v, key=lambda b: b["t"]) for k, v in sorted(out.items()) if len(v) >= 300}
 
 
+def or_pct(bars):
+    o = [b for b in bars if "09:15" <= b["t"] < "09:30"]
+    if len(o) < 10:
+        return None
+    return (max(b["h"] for b in o) - min(b["l"] for b in o)) / o[-1]["c"] * 100
+
+
 def five_min_closes(bars):
     return [b["c"] for b in bars if int(b["t"][3:]) % 5 == 4]
 
@@ -51,10 +58,17 @@ def run(sensex: dict, nifty: dict | None, days: int, cfg: dict | None = None, ke
         return {"ok": False, "error": f"only {len(dates)} days of Sensex minute data"}
     test = dates[-days:] if len(dates) > days + 5 else dates[5:]
     trades, day_rows = [], []
+    week_r: dict = {}
     for d in test:
         i = dates.index(d)
         prev = sensex[dates[i - 1]]
         levels = {"pdh": max(b["h"] for b in prev), "pdl": min(b["l"] for b in prev), "pdc": prev[-1]["c"]}
+        ors = [or_pct(sensex[x]) for x in dates[max(0, i - 10):i]]
+        ors = [x for x in ors if x]
+        if ors:
+            levels["avg_or_pct"] = sum(ors) / len(ors)
+        wk = dt.date.fromisoformat(d).isocalendar()[:2]
+        levels["week_r"] = week_r.get(wk, 0.0)
         seed = []
         for pd_ in dates[max(0, i - 5):i]:
             seed += five_min_closes(sensex[pd_])
@@ -76,6 +90,7 @@ def run(sensex: dict, nifty: dict | None, days: int, cfg: dict | None = None, ke
                            "sl": round(tr["sl"], 1), "r": round(tr["r"], 2), "exit": tr["exit"],
                            "risk_pts": round(tr["risk"], 1)})
         day_rows.append({"day": d, "trades": len(br.trades), "r": round(sum(t["r"] for t in br.trades), 2)})
+        week_r[wk] = week_r.get(wk, 0.0) + sum(t["r"] for t in br.trades)
     if keep_all:
         return {"ok": True, "all_days": test, "all_trades": trades}
     return {"ok": True, "days": len(test), "from": test[0], "to": test[-1], "stats": stats(trades),
@@ -121,6 +136,97 @@ COST_R = 0.07   # options charges + spread per round trip, approx in R (conserva
 
 def _net(trades):
     return [dict(t, r=round(t["r"] - COST_R, 3)) for t in trades]
+
+
+TREND_GRID = {"exit_mode": ["trail"], "time_stop_min": [0], "max_trades": [2], "week_loss_cap_r": [3.0],
+              "or_narrow_ratio": [0.0, 0.8, 1.0], "require_pd_break": [False, True], "sl_mult": [0.7, 1.0],
+              "trail_bars": [2, 3], "max_losses_day": [1, 2], "partial_frac": [0.0, 0.33]}
+
+
+QUICK_GRID = {"exit_mode": ["trail"], "time_stop_min": [0], "max_trades": [2], "week_loss_cap_r": [3.0],
+              "partial_r": [0.5, 0.6, 0.75, 1.0], "partial_frac": [0.5, 0.7], "or_narrow_ratio": [0.0, 0.8],
+              "require_pd_break": [False, True], "sl_mult": [1.0, 1.3], "trail_bars": [2], "max_losses_day": [1, 2]}
+
+
+def lab_quick(sensex: dict, nifty: dict | None, days: int = 120, test_days: int = 40, progress=None) -> dict:
+    """'Quick profit + runner' for a ~70% win rate: small first target (book most), SL to cost, runner trails."""
+    keys = list(QUICK_GRID)
+    combos = []
+    for vals in itertools.product(*QUICK_GRID.values()):
+        cfg = dict(zip(keys, vals))
+        cfg["be_at_r"] = cfg["partial_r"]          # SL to cost exactly when the quick target is booked
+        combos.append(cfg)
+    rows, split = [], None
+    for i, cfg in enumerate(combos):
+        if progress and i % 8 == 0:
+            progress(f"testing {i + 1}/{len(combos)}")
+        res = run(sensex, nifty, days, cfg, keep_all=True)
+        if not res.get("ok"):
+            return res
+        split = res["all_days"][-test_days]
+        tr = _net(res["all_trades"])
+        rows.append({"rules": cfg, "train": stats([t for t in tr if t["day"] < split]),
+                     "test": stats([t for t in tr if t["day"] >= split])})
+
+    def good(s, n_min):
+        return (s.get("trades", 0) >= n_min and s.get("win_pct", 0) >= 65 and s.get("avg_r", -1) > 0.03
+                and s.get("max_dd_r", -99) >= -6)
+
+    picked = sorted([r for r in rows if good(r["train"], 20)], key=lambda r: (-r["train"]["avg_r"], -r["train"]["win_pct"]))[:10]
+    for r in picked:
+        r["passed_test"] = good(r["test"], 8)
+    winner = next((r for r in picked if r["passed_test"]), None)
+    if winner:
+        w = winner["test"]
+        verdict = ("FOUND", f"70% type rule test period (last {test_days} days) lo pass: win {w['win_pct']}%, "
+                            f"avg {w['avg_r']:+.2f}R/trade (charges taruvata). 2 weeks paper, tarvata 1 lot.")
+    else:
+        verdict = ("NOT FOUND", "Win 65%+ and profit rendu kalipi test period lo pass ayye rule dorakaledu. "
+                                "Buying lo 70% ravatledu - credit spread (selling + hedge) chuddam.")
+    hi = max(rows, key=lambda r: (r["test"].get("win_pct", 0), r["test"].get("avg_r", -9)))
+    return {"ok": True, "mode": "quick", "combos": len(combos), "days": days, "test_from": split,
+            "cost_r_per_trade": COST_R, "verdict": {"label": verdict[0], "text": verdict[1]}, "winner": winner,
+            "top": picked, "highest_win_rate": hi,
+            "criteria": "Train: >=20 trades, win >=65%, avg > +0.03R, DD >= -6R. Test: same with >=8 trades. Costs 0.07R/trade."}
+
+
+def lab_trend(sensex: dict, nifty: dict | None, days: int = 120, test_days: int = 40, progress=None) -> dict:
+    """'Small loss, big win': trailing exits. Pass = positive expectancy and limited drawdown out of sample."""
+    keys = list(TREND_GRID)
+    combos = list(itertools.product(*TREND_GRID.values()))
+    rows, split = [], None
+    for i, vals in enumerate(combos):
+        cfg = dict(zip(keys, vals))
+        if progress and i % 6 == 0:
+            progress(f"testing {i + 1}/{len(combos)}")
+        res = run(sensex, nifty, days, cfg, keep_all=True)
+        if not res.get("ok"):
+            return res
+        split = res["all_days"][-test_days]
+        tr = _net(res["all_trades"])
+        rows.append({"rules": cfg, "train": stats([t for t in tr if t["day"] < split]),
+                     "test": stats([t for t in tr if t["day"] >= split])})
+
+    def good(s, n_min, exp):
+        return s.get("trades", 0) >= n_min and s.get("avg_r", -1) >= exp and s.get("max_dd_r", -99) >= -6
+
+    picked = sorted([r for r in rows if good(r["train"], 20, 0.2)], key=lambda r: -r["train"]["avg_r"])[:10]
+    for r in picked:
+        r["passed_test"] = good(r["test"], 8, 0.1)
+    winner = next((r for r in picked if r["passed_test"]), None)
+    if winner:
+        w = winner["test"]
+        verdict = ("FOUND", f"Small-loss big-win rule test period (last {test_days} days) lo pass: avg {w['avg_r']:+.2f}R/trade, "
+                            f"win {w['win_pct']}%, avg win {w['avg_win_r']}R vs avg loss {w['avg_loss_r']}R (charges taruvata). "
+                            "2 weeks paper, tarvata 1 lot.")
+    else:
+        verdict = ("NOT FOUND", "Trailing rules lo kuda test period lo +0.1R/trade pass ayye combination dorakaledu. "
+                                "Ee data lo edge ledu - real money vaddu.")
+    best_train = max(rows, key=lambda r: r["train"].get("avg_r", -9))
+    return {"ok": True, "mode": "trend", "combos": len(combos), "days": days, "test_from": split,
+            "cost_r_per_trade": COST_R, "verdict": {"label": verdict[0], "text": verdict[1]}, "winner": winner,
+            "top": picked, "best_train_only": best_train,
+            "criteria": "Train: >=20 trades, avg >= +0.2R, max DD >= -6R. Test: >=8 trades, avg >= +0.1R, max DD >= -6R. Costs 0.07R/trade."}
 
 
 def lab(sensex: dict, nifty: dict | None, days: int = 120, test_days: int = 40, progress=None) -> dict:

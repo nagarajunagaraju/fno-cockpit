@@ -24,6 +24,12 @@ DEFAULTS = {
     "be_after_t1": True,      # move SL to cost after T1
     "sl_mult": 1.0,           # SL distance multiplier (wider SL)
     "require_pd_break": False,  # CE only above ninnati high, PE only below ninnati low
+    # "small loss, big win" mode
+    "exit_mode": "targets",   # "targets" (T1/T2) or "trail" (BE at +1R, partial, trailing stop, 15:15)
+    "be_at_r": 1.0, "partial_r": 2.0, "partial_frac": 0.33, "trail_bars": 2,
+    "or_narrow_ratio": 0.0,   # >0: trade only if today's opening range <= ratio x avg of last 10 days
+    "max_losses_day": 1,
+    "week_loss_cap_r": 0.0,   # >0: stop for the week after this many R lost (live + backtest)
 }
 
 
@@ -65,6 +71,8 @@ class Brain:
         self.nifty_chg = None
         self.vix_chg = None
         self.last = None
+        self.narrow = None
+        self.or_pct = None
 
     # ------------------------------------------------------------------ helpers
     def _ev(self, t, kind, text, important=False, **data):
@@ -164,9 +172,18 @@ class Brain:
         c = bar["c"]
         if t + 1 == hm(cfg["or_end"]):
             w = (self.orh - self.orl) / c * 100
-            self._ev(bar["t"], "INFO", f"Opening range ready: {fmt(self.orl)} - {fmt(self.orh)} ({w:.2f}%). "
+            avg = self.lv.get("avg_or_pct")
+            self.or_pct = w
+            self.narrow = None if not avg else w <= cfg["or_narrow_ratio"] * avg if cfg["or_narrow_ratio"] > 0 else None
+            extra = ""
+            if avg:
+                extra = (f" Gata 10 rojula avg range {avg:.2f}%. " +
+                         ("Ivala range CHINNADI - pedda move chance ekkuva ✅" if w <= avg * 0.8 else
+                          "Ivala range PEDDADI - move ippatike ayyindi, jagratta." if w >= avg * 1.3 else "Normal range."))
+            self._ev(bar["t"], "INFO", f"Opening range ready: {fmt(self.orl)} - {fmt(self.orh)} ({w:.2f}%).{extra} "
                                        f"Paina 5-min close aithe CE side, kinda close aithe PE side chustam. Madhyalo unte wait.", True)
             return
+        self._trail(bar)
         if self.orh is None or t + 1 < hm(cfg["or_end"]):
             return
         near = self.cfg["touch_pct"] / 100
@@ -175,14 +192,20 @@ class Brain:
         n_ok_bear = self.nifty_chg is None or self.nifty_chg < 0
         vix_bad = self.vix_chg is not None and self.vix_chg >= cfg["vix_spike_pct"]
         in_window = hm(cfg["first_entry"]) <= t + 1 <= hm(cfg["last_entry"])
-        done_day = (len(self.trades) >= cfg["max_trades"]) or (cfg["stop_after_loss"] and self.losses > 0)
+        max_l = cfg["max_losses_day"] if cfg["stop_after_loss"] else 99
+        week_stop = cfg["week_loss_cap_r"] > 0 and self.lv.get("week_r", 0) <= -cfg["week_loss_cap_r"]
+        done_day = (len(self.trades) >= cfg["max_trades"]) or self.losses >= max_l or week_stop
         prev = self.bars5[-2] if len(self.bars5) >= 2 else None
         msgs = []
         for side in ("BULL", "BEAR"):
             up = side == "BULL"
             st = self.state[side]
-            lvl = max(self.orh, self.ema) if up else min(self.orl, self.ema)
-            beyond_or = c > self.orh if up else c < self.orl
+            pdb = cfg["require_pd_break"]
+            if pdb:
+                lvl = max(self.orh, self.lv["pdh"]) if up else min(self.orl, self.lv["pdl"])
+            else:
+                lvl = max(self.orh, self.ema) if up else min(self.orl, self.ema)
+            beyond_or = (c > lvl if pdb else c > self.orh) if up else (c < lvl if pdb else c < self.orl)
             right_ema = c > self.ema if up else c < self.ema
             nifty_ok = n_ok_bull if up else n_ok_bear
             fail = c < self.ema * (1 - brk) if up else c > self.ema * (1 + brk)
@@ -213,9 +236,11 @@ class Brain:
                     self.pb_ext[side] = min(self.pb_ext[side], bar["l"]) if up else max(self.pb_ext[side], bar["h"])
                     trig = prev and ((c > prev["h"]) if up else (c < prev["l"]))
                     if trig and right_ema:
-                        if not in_window or done_day or self.trade is not None or vix_bad or not nifty_ok:
+                        wide = cfg["or_narrow_ratio"] > 0 and self.narrow is False
+                        if not in_window or done_day or self.trade is not None or vix_bad or not nifty_ok or wide:
                             why = ("entry time ayipoyindi (13:30 tarvata)" if not in_window else
-                                   "ivala trades limit / loss stop" if done_day else
+                                   ("week loss limit reached" if week_stop else "ivala trades limit / loss stop") if done_day else
+                                   "opening range pedda di - big move chance takkuva" if wide else
                                    "already oka trade lo unnam" if self.trade else
                                    f"VIX {self.vix_chg:+.1f}% spike - risky" if vix_bad else "NIFTY agree avvatledu")
                             msgs.append(("WAIT", f"{'CE' if up else 'PE'} trigger vachindi kani skip: {why}.", False))
@@ -269,14 +294,18 @@ class Brain:
             self._ev(bar["t"], "WAIT", f"{'CE' if up else 'PE'} trigger kani {block[0]} {fmt(block[1])} chala daggara "
                                        f"({fmt(abs(block[1] - entry))} pts, risk {fmt(risk)} pts). Room ledu - skip.", True)
             return
-        t1 = entry + cfg["t1_r"] * risk if up else entry - cfg["t1_r"] * risk
+        t1r = cfg["partial_r"] if cfg["exit_mode"] == "trail" else cfg["t1_r"]
+        t1 = entry + t1r * risk if up else entry - t1r * risk
         t2 = entry + cfg["t2_r"] * risk if up else entry - cfg["t2_r"] * risk
         self.trade = {"side": side, "entry": entry, "sl": sl, "stop": sl, "t1": t1, "t2": t2, "risk": risk,
-                      "t": bar["t"], "m": hm(bar["t"]) - 1, "half": False, "r": 0.0}
+                      "t": bar["t"], "m": hm(bar["t"]) - 1, "half": False, "r": 0.0,
+                      "be": False, "partial": False, "realized": 0.0, "remaining": 1.0}
         self.trades.append(self.trade)
         self._ev(bar["t"], "SIGNAL",
                  f"🔥 {'BUY CE' if up else 'BUY PE'} - pullback tarvata {'paiki' if up else 'kindiki'} turn. "
-                 f"Sensex entry {fmt(entry)}, SL {fmt(sl)} ({fmt(risk)} pts), T1 {fmt(t1)}, T2 {fmt(t2)}.", True,
+                 + (f"Sensex entry {fmt(entry)}, SL {fmt(sl)} ({fmt(risk)} pts). +1R ({fmt(entry + risk if up else entry - risk)}) "
+                  f"vachaka SL cost ki, 2R ({fmt(t1)}) daggara 1/3 book, migatadi trailing." if cfg["exit_mode"] == "trail" else
+                  f"Sensex entry {fmt(entry)}, SL {fmt(sl)} ({fmt(risk)} pts), T1 {fmt(t1)}, T2 {fmt(t2)}."), True,
                  side=side, spot_entry=entry, spot_sl=sl, spot_t1=t1, spot_t2=t2)
 
     def _manage_trade(self, b, t):
@@ -285,6 +314,8 @@ class Brain:
             return
         up = tr["side"] == "BULL"
         cfg = self.cfg
+        if cfg["exit_mode"] == "trail":
+            return self._manage_trail(b, t, tr, up, cfg)
         f = cfg["t1_exit_frac"]
         rest = 1.0 - f
         hit_sl = b["l"] <= tr["stop"] if up else b["h"] >= tr["stop"]
@@ -327,6 +358,51 @@ class Brain:
             if not tr["half"] and move < 0:
                 self.losses += 1
             self._close(b["t"], "SQUARE_OFF", f"15:15 - position close chey at {fmt(b['c'])}.")
+
+    def _manage_trail(self, b, t, tr, up, cfg):
+        sgn = 1 if up else -1
+        if (b["l"] <= tr["stop"]) if up else (b["h"] >= tr["stop"]):
+            leg = (tr["stop"] - tr["entry"]) / tr["risk"] * sgn
+            tr["r"] = tr["realized"] + tr["remaining"] * leg
+            loss = tr["r"] < 0
+            if loss:
+                self.losses += 1
+            why = "SL" if not tr["be"] else ("TRAIL" if leg > 0.01 else "COST")
+            self._close(b["t"], why, {"SL": f"SL hit at {fmt(tr['stop'])} - chinna loss, plan prakaram.",
+                                      "COST": f"Cost daggara exit ({fmt(tr['stop'])}) - loss ledu.",
+                                      "TRAIL": f"Trailing SL {fmt(tr['stop'])} hit - profit book."}[why])
+            return
+        best = (b["h"] - tr["entry"]) / tr["risk"] * sgn if up else (tr["entry"] - b["l"]) / tr["risk"]
+        if not tr["be"] and best >= cfg["be_at_r"]:
+            tr["be"], tr["stop"], tr["half"] = True, tr["entry"], True
+            self._ev(b["t"], "T1", f"+{cfg['be_at_r']:g}R vachindi ✅ SL ni cost ({fmt(tr['entry'])}) ki marchu - ika loss ledu.", True)
+        if cfg["partial_frac"] > 0 and not tr["partial"] and best >= cfg["partial_r"]:
+            tr["partial"] = True
+            tr["realized"] += cfg["partial_frac"] * cfg["partial_r"]
+            tr["remaining"] -= cfg["partial_frac"]
+            self._ev(b["t"], "T1", f"🎯 +{cfg['partial_r']:g}R ({fmt(tr['t1'])}) - {int(cfg['partial_frac'] * 100)}% book chey. "
+                                   f"Migatadi trailing tho run avvanivvu.", True)
+        if t >= hm(cfg["square_off"]):
+            move = (b["c"] - tr["entry"]) / tr["risk"] * sgn
+            tr["r"] = tr["realized"] + tr["remaining"] * move
+            if tr["r"] < 0:
+                self.losses += 1
+            self._close(b["t"], "SQUARE_OFF", f"15:15 - motham close chey at {fmt(b['c'])}.")
+
+    def _trail(self, bar):
+        """On each completed 5-min bar: after breakeven, trail SL under the last N 5-min lows (above highs for PE)."""
+        tr = self.trade
+        if tr is None or self.cfg["exit_mode"] != "trail" or not tr["be"]:
+            return
+        n = self.cfg["trail_bars"]
+        last = self.bars5[-n:]
+        if len(last) < n:
+            return
+        up = tr["side"] == "BULL"
+        new = min(x["l"] for x in last) if up else max(x["h"] for x in last)
+        if (up and new > tr["stop"]) or (not up and new < tr["stop"]):
+            tr["stop"] = new
+            self._ev(bar["t"], "TRAIL", f"Trailing SL {fmt(new)} ki penchu (last {n} candles {'low' if up else 'high'}).", False)
 
     def _close(self, t, why, text):
         tr = self.trade
