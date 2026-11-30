@@ -22,6 +22,7 @@ install_autoupdate() {
   cp "$SRC/deploy/fno-cockpit-autoupdate.service" "$SRC/deploy/fno-cockpit-autoupdate.timer" /etc/systemd/system/
   systemctl daemon-reload
   systemctl enable --now fno-cockpit-autoupdate.timer >/dev/null 2>&1 || true
+  systemctl restart fno-cockpit-autoupdate.timer >/dev/null 2>&1 || true   # pick up schedule changes
 }
 
 if [ -f "$APP/config.json" ] && [ -f /etc/caddy/Caddyfile ] && grep -q reverse_proxy /etc/caddy/Caddyfile; then
