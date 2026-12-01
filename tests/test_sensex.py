@@ -191,8 +191,11 @@ class FakeManager:
         self.triggers.append(plan)
         return {"created": True, "id": 1}
 
-    def update(self, *a):
+    def update(self, *a, **k):
         self.updates += 1
+
+    def brain_exit(self, *a):
+        self.exits = getattr(self, "exits", 0) + 1
 
 
 def test_live_engine_init_poll_and_contract():
@@ -323,3 +326,102 @@ def test_next_week_expiry_on_any_weekday():
     assert lv.chain["expiry"] == "2026-12-10"
     lv._load_chain(lv.src.kite, dt.date(2026, 12, 3))      # Thursday (expiry day): next week too
     assert lv.chain["expiry"] == "2026-12-10"
+
+
+# ------------------------------------------------------------------ stocks engine
+class FakeKiteStocks:
+    def quote(self, keys):
+        out = {}
+        for k in keys:
+            if k == "NSE:NIFTY 50":
+                out[k] = {"instrument_token": 256265, "last_price": 24700.0, "ohlc": {"close": 24500.0}}
+            elif k.startswith("NSE:NIFTY"):
+                out[k] = {"instrument_token": 1, "last_price": 101.0, "ohlc": {"close": 100.0}}
+            elif k.startswith("NSE:"):
+                sym = k[4:]
+                lp = 1030.0 if sym == "AAA" else 1001.0
+                out[k] = {"last_price": lp, "volume": 3_000_000 if sym == "AAA" else 100_000, "average_price": 1015.0}
+            elif k.startswith("NFO:"):
+                strike = float(k[-8:-2])
+                typ = k[-2:]
+                intr = max(0.0, 1030 - strike) if typ == "CE" else max(0.0, strike - 1030)
+                p = intr + 20
+                out[k] = {"last_price": p, "oi": 50000, "depth": {"buy": [{"price": p - 0.1}], "sell": [{"price": p + 0.1}]}}
+        return out
+
+    def historical_data(self, token, frm, to, interval, oi=False):
+        if interval == "day":
+            d0 = dt.datetime(2026, 11, 1)
+            return [{"date": d0 + dt.timedelta(days=i), "open": 990, "high": 1010, "low": 985, "close": 1000,
+                     "volume": 2_000_000} for i in range(25)]
+        if interval == "5minute":
+            return [{"date": dt.datetime(2026, 11, 30, 9, 15), "close": 1000.0}] * 40
+        base = dt.datetime(2026, 12, 2, 9, 15)
+        return [{"date": base + dt.timedelta(minutes=i), "open": 1000 + i * 0.5, "high": 1001 + i * 0.5,
+                 "low": 999 + i * 0.5, "close": 1000.5 + i * 0.5, "volume": 10000} for i in range(60)]
+
+
+class FakeSrcStocks:
+    def __init__(self):
+        self.kite = FakeKiteStocks()
+        self.universe = [{"symbol": s, "fut": f"{s}26DECFUT", "fut_token": 1, "cash_token": i + 10, "lot_size": 500,
+                          "expiry": "2026-12-29"} for i, s in enumerate(["AAA", "BBB", "CCC"])]
+        legs = [{"tradingsymbol": f"AAA26DEC{k:06d}{t}", "strike": k, "instrument_type": t, "lot_size": 500}
+                for k in range(1000, 1060, 10) for t in ("CE", "PE")]
+        self.opts = {"AAA": {"2026-12-29": legs}}
+
+    def logged_in(self):
+        return True
+
+
+def test_stocks_engine_picks_in_play_and_makes_plan():
+    from app.engine.config import merged
+    from app.engine import store
+    from app.sensex.stocks import StockLive
+    store.kv_set("stocks_universe", None)
+    cfg = merged({})
+    st = StockLive(FakeSrcStocks(), FakeManager(), lambda: cfg)
+    now = dt.datetime(2026, 12, 2, 10, 15, tzinfo=dt.timezone(dt.timedelta(hours=5, minutes=30)))
+    st._init_day(st.src.kite, now)
+    assert set(st.uni) == {"AAA", "BBB", "CCC"}
+    st._poll(st.src.kite, now)
+    v = st.view()
+    assert [p["symbol"] for p in v["in_play"]] == ["AAA"]       # +3% with 1.5x+ volume, above yesterday high
+    assert "AAA" in st.brains and v["universe"] == 3
+    e = {"t": "10:15", "side": "BULL", "spot_entry": 1030.0, "spot_sl": 1024.0, "spot_t1": 1039.0, "spot_t2": 1045.0,
+         "text": "AAA test"}
+    st._poll(st.src.kite, now)                    # next poll also fetches AAA's option chain
+    st.trades_today = 1
+    st._make_signal("AAA", e, now)
+    plan = st.manager.triggers[0]
+    assert plan["brain_managed"] and plan["tradingsymbol"].endswith("CE") and plan["lots"] >= 1
+    assert plan["sl_premium"] < plan["entry_premium"]
+
+
+def test_stocks_backtest_replay():
+    from app.sensex import backtest_stocks as bs
+    rnd = random.Random(9)
+    stock, nifty = {}, {}
+    d = dt.date(2026, 6, 1)
+    px = 1000.0
+    for i in range(45):
+        while d.weekday() >= 5:
+            d += dt.timedelta(days=1)
+        drift = rnd.choice([-1, 1]) * rnd.uniform(0.5, 2.5)
+        bars, nb = [], []
+        for t in mins():
+            o = px
+            px *= 1 + rnd.gauss(drift / 375 / 100, 0.001)
+            bars.append({"t": t, "o": o, "h": max(o, px) + 0.3, "l": min(o, px) - 0.3, "c": px,
+                         "v": rnd.randint(5000, 20000) * (3 if abs(drift) > 1.5 else 1)})
+            nb.append({"t": t, "o": 1, "h": 1, "l": 1, "c": 24500 + (px - 1000)})
+        stock[d.isoformat()], nifty[d.isoformat()] = bars, nb
+        d += dt.timedelta(days=1)
+    days = sorted(stock)[-20:]
+    tr = bs.run_stock("AAA", stock, nifty, None, days)
+    assert all(t["r"] >= -1.1 for t in tr)
+    taken = bs.portfolio(tr + [dict(t, symbol="BBB", time="09:50") for t in tr])
+    per_day = defaultdict(int) if False else {}
+    for t in taken:
+        per_day[t["day"]] = per_day.get(t["day"], 0) + 1
+    assert all(v <= 2 for v in per_day.values())

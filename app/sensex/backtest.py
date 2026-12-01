@@ -16,7 +16,7 @@ from .brain import Brain
 IST = dt.timezone(dt.timedelta(hours=5, minutes=30))
 
 
-def fetch_minutes(kite, token: int, days: int, cache: Path, progress=None) -> dict[str, list[dict]]:
+def fetch_minutes(kite, token: int, days: int, cache: Path, progress=None, with_volume: bool = False) -> dict[str, list[dict]]:
     """{date: [{"t","o","h","l","c"}...]} for the last `days` trading days (+ warm-up), cached per chunk."""
     cache.mkdir(parents=True, exist_ok=True)
     end = dt.datetime.now(IST).date() - dt.timedelta(days=1)
@@ -25,18 +25,18 @@ def fetch_minutes(kite, token: int, days: int, cache: Path, progress=None) -> di
     d = start
     while d <= end:
         e = min(d + dt.timedelta(days=55), end)
-        f = cache / f"{token}_{d}_{e}.json"
+        f = cache / f"{token}_{d}_{e}{'_v' if with_volume else ''}.json"
         if f.exists() and e < end:
             rows = json.loads(f.read_text())
         else:
             if progress:
                 progress(f"downloading {token} {d}..{e}")
             rows = [{"d": c["date"].strftime("%Y-%m-%d"), "t": c["date"].strftime("%H:%M"), "o": c["open"],
-                     "h": c["high"], "l": c["low"], "c": c["close"]}
+                     "h": c["high"], "l": c["low"], "c": c["close"], "v": c.get("volume", 0)}
                     for c in kite.historical_data(token, d, e + dt.timedelta(days=1), "minute")]
             f.write_text(json.dumps(rows))
         for r in rows:
-            out[r["d"]].append({k: r[k] for k in ("t", "o", "h", "l", "c")})
+            out[r["d"]].append({k: r.get(k, 0) for k in (("t", "o", "h", "l", "c", "v") if with_volume else ("t", "o", "h", "l", "c"))})
         d = e + dt.timedelta(days=1)
     return {k: sorted(v, key=lambda b: b["t"]) for k, v in sorted(out.items()) if len(v) >= 300}
 

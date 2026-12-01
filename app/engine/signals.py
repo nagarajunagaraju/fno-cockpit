@@ -174,11 +174,14 @@ class SignalManager:
         return {"created": True, "id": sid}
 
     # ------------------------------------------------------------ lifecycle / paper
-    def update(self, now, quotes: dict, spot_close: dict):
-        """quotes: {tradingsymbol: {ltp, bid, ask}}; spot_close: {symbol: last completed 1-min close}."""
+    def update(self, now, quotes: dict, spot_close: dict, symbols: set | None = None):
+        """quotes: {tradingsymbol: {ltp, bid, ask}}; spot_close: {symbol: last completed 1-min close}.
+        symbols: only these signals (each engine updates its own signals with its own quotes)."""
         cfg = self.cfg()
         sq = hm(cfg["square_off_time"])
         for r in self.open_signals():
+            if symbols is not None and r["symbol"] not in symbols:
+                continue
             p = r["plan"]
             qd = quotes.get(p["tradingsymbol"]) or {}
             bid, ask = qd.get("bid"), qd.get("ask")
@@ -209,6 +212,8 @@ class SignalManager:
             if t_local >= sq:
                 px = exit_px or qd.get("ltp") or r["fill_price"]
                 self._exit(r, now, r["remaining_qty"], px, "Time exit (square-off)", final="EXPIRED")
+            elif p.get("brain_managed"):
+                continue    # exits follow the live commentary (brain EXIT events) - see brain_exit()
             elif (bid is not None and bid <= r["sl_current"]) or spot_broken:
                 px = exit_px if exit_px is not None else (qd.get("ltp") or r["sl_current"])
                 reason = "Premium stop hit" if (bid is not None and bid <= r["sl_current"]) else f"Spot closed beyond {p['spot_sl']}"
@@ -234,6 +239,17 @@ class SignalManager:
                 else:
                     self.emit(now, "T1", f"T1 hit: {p['tradingsymbol']} @ {bid}",
                               "1 lot only: holding for T2 with stop moved to entry", r["id"])
+
+    def brain_exit(self, now, signal_id, bid, reason, profit: bool):
+        """Exit a brain-managed paper signal at the current option bid when the commentary says exit."""
+        r = next((x for x in self.open_signals() if x["id"] == signal_id), None)
+        if r is None:
+            return
+        if r["status"] == "TRIGGERED":
+            self._close_unfilled(r, now, "INVALIDATED", f"Exit before entry fill: {reason}")
+            return
+        px = round(bid * (1 - self.cfg()["paper_slippage_pct"] / 100), 2) if bid else (r.get("last_bid") or r["fill_price"])
+        self._exit(r, now, r["remaining_qty"], px, reason, final="TARGET_HIT" if profit else "STOP_LOSS_HIT")
 
     def _close_unfilled(self, r, now, status, why):
         store.x("UPDATE signals SET status=?, closed_at=?, updated_at=?, outcome=?, gross_pnl=0, charges=0, net_pnl=0 WHERE id=?",

@@ -14,7 +14,7 @@ Strategy (index has no volume, so no VWAP):
 from __future__ import annotations
 
 DEFAULTS = {
-    "or_end": "09:30", "first_entry": "09:45", "last_entry": "13:30", "square_off": "15:15",
+    "or_end": "09:30", "first_entry": "09:45", "last_entry": "14:30", "square_off": "15:15",
     "ema_len": 20, "touch_pct": 0.10, "ema_break_pct": 0.05, "sl_buffer_pct": 0.03,
     "min_sl_pct": 0.12, "max_sl_pct": 0.45, "t1_r": 1.5, "t2_r": 2.5, "min_room_r": 1.0,
     "max_trades": 2, "stop_after_loss": True, "time_stop_min": 30, "time_stop_r": 0.5,
@@ -32,7 +32,10 @@ DEFAULTS = {
     "week_loss_cap_r": 0.0,   # >0: stop for the week after this many R lost (live + backtest)
     # "confirmed trade" mode: 7 checks must all pass
     "confirm_mode": False,
-    "confirm_strict": True,   # a check whose data is missing counts as NOT passed (live). Backtest sets False.
+    "confirm_strict": True,
+    "market_label": "NIFTY + BANKNIFTY", "vwap_label": "NIFTY fut VWAP",
+    "quiet": False,           # stocks: no 5-min STATUS lines, only important level breaks
+    "name": "Sensex",   # a check whose data is missing counts as NOT passed (live). Backtest sets False.
 }
 
 CONFIRM_PRESET = {"require_pd_break": True, "min_room_r": 2.0, "exit_mode": "trail", "partial_frac": 0.0,
@@ -46,7 +49,7 @@ def hm(t: str) -> int:
 
 
 def fmt(x: float) -> str:
-    return f"{x:,.0f}"
+    return f"{x:,.0f}" if abs(x) >= 5000 else f"{x:,.2f}"
 
 
 class Brain:
@@ -85,6 +88,9 @@ class Brain:
 
     # ------------------------------------------------------------------ helpers
     def _ev(self, t, kind, text, important=False, **data):
+        if self.cfg["quiet"] and (kind == "STATUS" or (kind == "LEVEL" and not important) or
+                                  (kind == "INFO" and not important)):
+            return None
         e = {"t": t, "kind": kind, "text": text, "important": important, **data}
         self.events.append(e)
         return e
@@ -136,7 +142,7 @@ class Brain:
             self.hi, self.lo = b["h"], b["l"]
             gap = (b["o"] - self.lv["pdc"]) / self.lv["pdc"] * 100
             self._ev(b["t"], "INFO",
-                     f"Sensex {fmt(b['o'])} lo open ({gap:+.2f}% vs ninnati close {fmt(self.lv['pdc'])}). "
+                     f"{self.cfg['name']} {fmt(b['o'])} lo open ({gap:+.2f}% vs ninnati close {fmt(self.lv['pdc'])}). "
                      f"Resistance: ninnati high {fmt(self.lv['pdh'])}, R1 {fmt(self.lv['r1'])}. "
                      f"Support: ninnati low {fmt(self.lv['pdl'])}, S1 {fmt(self.lv['s1'])}. "
                      f"First 15 min range form avvanivvu - ippude konaku.", True)
@@ -251,7 +257,7 @@ class Brain:
                     if trig and right_ema:
                         wide = cfg["or_narrow_ratio"] > 0 and self.narrow is False
                         if not in_window or done_day or self.trade is not None or vix_bad or not nifty_ok or wide:
-                            why = ("entry time ayipoyindi (13:30 tarvata)" if not in_window else
+                            why = ("entry time ayipoyindi (14:30 tarvata)" if not in_window else
                                    ("week loss limit reached" if week_stop else "ivala trades limit / loss stop") if done_day else
                                    "opening range pedda di - big move chance takkuva" if wide else
                                    "already oka trade lo unnam" if self.trade else
@@ -289,10 +295,12 @@ class Brain:
         add("Structure", None if last5 is None else (last5 > lvl if up else last5 < lvl),
             f"5-min close {fmt(last5) if last5 else '-'} vs ninnati {'high' if up else 'low'} {fmt(lvl)}")
         n, bn = (cx.get("nifty_or") or {}).get(side), (cx.get("bnf_or") or {}).get(side)
-        add("NIFTY + BANKNIFTY", None if n is None or bn is None else (n and bn),
-            f"NIFTY {'✓' if n else '✗' if n is False else '?'} BANKNIFTY {'✓' if bn else '✗' if bn is False else '?'} opening range {'paina' if up else 'kinda'}")
+        ml = self.cfg["market_label"]
+        n2 = ml.split(" + ")[-1]
+        add(ml, None if n is None or bn is None else (n and bn),
+            f"NIFTY {'✓' if n else '✗' if n is False else '?'} {n2} {'✓' if bn else '✗' if bn is False else '?'}")
         v = cx.get("vwap")
-        add("NIFTY fut VWAP", None if v is None else (v == ("ABOVE" if up else "BELOW")), f"NIFTY futures {v or 'data ledu'} VWAP")
+        add(self.cfg["vwap_label"], None if v is None else (v == ("ABOVE" if up else "BELOW")), f"price {v or 'data ledu'} VWAP")
         o = (cx.get("oi_flow") or {}).get(side)
         add("Option OI", o, cx.get("oi_text") or "OI data ledu")
         st = self.state[side]
@@ -365,9 +373,9 @@ class Brain:
         self.trades.append(self.trade)
         self._ev(bar["t"], "SIGNAL",
                  f"🔥 {'BUY CE' if up else 'BUY PE'} - pullback tarvata {'paiki' if up else 'kindiki'} turn. "
-                 + (f"Sensex entry {fmt(entry)}, SL {fmt(sl)} ({fmt(risk)} pts). +1R ({fmt(entry + risk if up else entry - risk)}) "
+                 + (f"{self.cfg['name']} entry {fmt(entry)}, SL {fmt(sl)} ({fmt(risk)} pts). +1R ({fmt(entry + risk if up else entry - risk)}) "
                   f"vachaka SL cost ki, 2R ({fmt(t1)}) daggara 1/3 book, migatadi trailing." if cfg["exit_mode"] == "trail" else
-                  f"Sensex entry {fmt(entry)}, SL {fmt(sl)} ({fmt(risk)} pts), T1 {fmt(t1)}, T2 {fmt(t2)}."), True,
+                  f"{self.cfg['name']} entry {fmt(entry)}, SL {fmt(sl)} ({fmt(risk)} pts), T1 {fmt(t1)}, T2 {fmt(t2)}."), True,
                  side=side, spot_entry=entry, spot_sl=sl, spot_t1=t1, spot_t2=t2)
 
     def _manage_trade(self, b, t):

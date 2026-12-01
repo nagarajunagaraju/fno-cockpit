@@ -41,6 +41,7 @@ sealed class Screen {
     data object Settings : Screen()
     data object Smf : Screen()
     data object Sensex : Screen()
+    data object Stocks : Screen()
 }
 
 class MainActivity : ComponentActivity() {
@@ -76,13 +77,13 @@ fun App(prefs: Prefs, openSignal: MutableState<Long>) {
     }
     BackHandler(enabled = stack.isNotEmpty()) { screen = stack.removeAt(stack.lastIndex) }
     val api = remember(prefs.serverUrl, prefs.token, screen) { Api(prefs.serverUrl, prefs.token) }
-    val isTab = screen in listOf(Screen.Sensex, Screen.Home, Screen.Paper, Screen.More)
+    val isTab = screen in listOf(Screen.Sensex, Screen.Stocks, Screen.Home, Screen.More)
 
     Scaffold(
         bottomBar = {
             if (isTab) NavigationBar {
-                listOf(Triple(Screen.Sensex, "Sensex", Icons.Filled.Search), Triple(Screen.Home, "Signals", Icons.Filled.Notifications),
-                    Triple(Screen.Paper, "Paper", Icons.Filled.ShoppingCart), Triple(Screen.More, "More", Icons.Filled.Menu)).forEach { (s, l, i) ->
+                listOf(Triple(Screen.Sensex, "Sensex", Icons.Filled.Search), Triple(Screen.Stocks, "Stocks", Icons.Filled.ShoppingCart),
+                    Triple(Screen.Home, "Signals", Icons.Filled.Notifications), Triple(Screen.More, "More", Icons.Filled.Menu)).forEach { (s, l, i) ->
                     NavigationBarItem(selected = screen == s, onClick = { tab(s) }, icon = { Icon(i, l) }, label = { Text(l) })
                 }
             }
@@ -104,6 +105,7 @@ fun App(prefs: Prefs, openSignal: MutableState<Long>) {
                 Screen.Settings -> SettingsScreen(prefs, first = false) { tab(Screen.Home) }
                 Screen.Smf -> SmfScreen(api, ::go)
                 Screen.Sensex -> SensexScreen(api, ::go)
+                Screen.Stocks -> StocksScreen(api, ::go)
             }
         }
     }
@@ -206,7 +208,7 @@ fun HomeScreen(api: Api, prefs: Prefs, go: (Screen) -> Unit) {
 fun MoreScreen(go: (Screen) -> Unit) {
     Column(Modifier.fillMaxSize().padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
         Text("More", fontSize = 22.sp, fontWeight = FontWeight.Bold)
-        listOf("Smart Money (SMF) - evening lists" to Screen.Smf, "Signal history" to Screen.History, "Backtesting" to Screen.Backtest, "Risk management" to Screen.Risk,
+        listOf("Paper trading" to Screen.Paper, "Smart Money (SMF) - evening lists" to Screen.Smf, "Signal history" to Screen.History, "Backtesting" to Screen.Backtest, "Risk management" to Screen.Risk,
             "Data / API health" to Screen.Health, "Settings (server, token, alerts)" to Screen.Settings).forEach { (t, s) ->
             Card(onClick = { go(s) }) { Text(t, fontSize = 16.sp) }
         }

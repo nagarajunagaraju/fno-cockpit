@@ -287,6 +287,11 @@ class SensexLive:
             evs = self.brain.on_bar(bar, nifty_chg=self._chg(NIFTY), vix_chg=self._chg(VIX), oi_levels=self._oi_levels(spot),
                                     ctx=self._make_ctx(spot))
         for e in evs:
+            if e["kind"] == "EXIT" and getattr(self, "sig_id", None):
+                q = (self.quotes.get(f"BFO:{self.sig_ts}") or {}).get("depth") or {}
+                bid = ((q.get("buy") or [{}])[0] or {}).get("price")
+                self.manager.brain_exit(now, self.sig_id, bid, e["text"][:120], (e.get("result_r") or 0) > 0)
+                self.sig_id = None
             if e["kind"] == "EXIT" and e.get("result_r") is not None:
                 wk = list(now.date().isocalendar()[:2])
                 wr = store.kv_get("sensex_week") or {}
@@ -382,6 +387,7 @@ class SensexLive:
                 "dte": options.days_to_expiry(self.chain["expiry"]),
                 "rr_t1": round((t1 - entry) / (entry - sl), 2), "rr_t2": round((t2 - entry) / (entry - sl), 2),
                 "signal_time": now.isoformat(timespec="seconds"), "confidence": "RULES",
+                "brain_managed": self.brain.cfg["exit_mode"] == "trail",
                 "why_entry": e["text"], "why_strike": f"{c['strike']:g}{typ}: delta {dlt:.2f} (target {cfg['sensex_target_delta']}), "
                                                      f"spread {c['spread_pct']}%, IV {c['iv']}%, OI {c['oi']:,}",
                 "invalidation": f"Sensex 1-min close {'below' if side == 'BULL' else 'above'} {fmt(e['spot_sl'])}"}
@@ -396,6 +402,8 @@ class SensexLive:
                f"{lots} lot ({qty} qty), max loss ₹{plan['max_loss']:,}.")
         if not res.get("created"):
             txt = f"Option plan {c['ts']} ready kani risk rule block chesindi: {res.get('reason')}."
+        self.sig_id = res.get("id") if res.get("created") else None
+        self.sig_ts = c["ts"]
         self._add({"t": e["t"], "kind": "PLAN", "important": False, "text": txt, "signal_id": res.get("id")}, notify=False)
 
     def _paper_update(self, now):
@@ -407,7 +415,7 @@ class SensexLive:
                                  "bid": ((d.get("buy") or [{}])[0] or {}).get("price") or None,
                                  "ask": ((d.get("sell") or [{}])[0] or {}).get("price") or None}
         last = self.brain.bars1[-1]["c"] if self.brain and self.brain.bars1 else None
-        self.manager.update(now, quotes, {"SENSEX": last} if last else {})
+        self.manager.update(now, quotes, {"SENSEX": last} if last else {}, symbols={"SENSEX"})
 
     # ------------------------------------------------------------------ API view
     def view(self, after: int = 0) -> dict:

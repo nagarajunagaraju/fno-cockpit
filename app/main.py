@@ -97,6 +97,9 @@ if acquire_singleton(engine_store.DATA / "scanner.lock"):
         SENSEX_CTX["src"] = source
         SENSEX_CTX["live"] = SensexLive(source, scanner.manager, get_cfg)
         SENSEX_CTX["live"].start()
+        from .sensex.stocks import StockLive
+        SENSEX_CTX["stocks"] = StockLive(source, scanner.manager, get_cfg)
+        SENSEX_CTX["stocks"].start()
 else:
     CTX["singleton"] = "another process already runs the scanner - not started here"
     log.warning(CTX["singleton"])

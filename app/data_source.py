@@ -271,6 +271,12 @@ class KiteSource:
             nse = {i["tradingsymbol"]: i["instrument_token"] for i in nse_list}
             # kept so the feed does not download the big instrument dump a second time (Kite throttles it)
             self.index_tokens = {i["tradingsymbol"]: i["instrument_token"] for i in nse_list if i.get("segment") == "INDICES"}
+            idx_f: dict[str, dict] = {}
+            for i in nfo:
+                if i["instrument_type"] == "FUT" and i["name"] in INDEX_NAMES and i["expiry"] >= today:
+                    if i["name"] not in idx_f or i["expiry"] < idx_f[i["name"]]["expiry"]:
+                        idx_f[i["name"]] = i
+            self.index_futs = {n: f["tradingsymbol"] for n, f in idx_f.items()}
             futs: dict[str, dict] = {}
             for i in nfo:
                 if i["instrument_type"] != "FUT" or i["name"] in INDEX_NAMES:

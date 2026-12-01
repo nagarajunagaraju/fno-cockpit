@@ -11,7 +11,7 @@ from ..engine import store
 from . import backtest as bt
 
 router = APIRouter(prefix="/api/sensex", tags=["sensex"])
-CTX = {"live": None, "src": None}
+CTX = {"live": None, "src": None, "stocks": None}
 JOB = {"running": False, "stage": None, "error": None}
 IST = dt.timezone(dt.timedelta(hours=5, minutes=30))
 
@@ -138,3 +138,49 @@ def rules_set(r: Rules):
         raise HTTPException(400, f"unknown rule keys {sorted(bad)}")
     store.kv_set("sensex_rules", r.rules)
     return {"ok": True, "rules": r.rules, "note": "Repu morning nunchi (or server restart) live lo apply avutundi"}
+
+
+@router.get("/stocks")
+def stocks_live(after: int = 0):
+    st = CTX["stocks"]
+    if st is None:
+        raise HTTPException(503, "Stocks engine not running")
+    return st.view(after)
+
+
+SJOB = {"running": False, "stage": None, "error": None}
+
+
+@router.get("/stocks/backtest")
+def stocks_bt_get():
+    return {"job": SJOB, "result": store.kv_get("stocks_backtest")}
+
+
+@router.post("/stocks/backtest")
+def stocks_bt_run(p: BT):
+    if SJOB["running"]:
+        raise HTTPException(409, "already running")
+    src = CTX["src"]
+    if src is None or not getattr(src, "kite", None) or not src.logged_in():
+        raise HTTPException(409, "Kite login kavali")
+    uni = (store.kv_get("stocks_universe") or {}).get("uni")
+    if not uni:
+        raise HTTPException(409, "Stocks list inka ready kaaledu (market day lo login tarvata ~5 min)")
+    days = max(20, min(p.days, 120))
+
+    def work():
+        SJOB.update(running=True, error=None, stage="starting")
+        try:
+            from . import backtest_stocks
+            u = [{"symbol": s, "cash": v["cash"]} for s, v in uni.items()]
+            res = backtest_stocks.run(src.kite, u, days, store.DATA / "cache" / "stocks", lambda s: SJOB.update(stage=s))
+            res["created_at"] = dt.datetime.now(IST).isoformat(timespec="seconds")
+            store.kv_set("stocks_backtest", res)
+            SJOB["stage"] = "done"
+        except Exception as e:
+            SJOB.update(error=f"{type(e).__name__}: {e}", stage="failed")
+        finally:
+            SJOB["running"] = False
+
+    threading.Thread(target=work, daemon=True).start()
+    return {"started": True, "days": days}
