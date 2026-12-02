@@ -184,3 +184,41 @@ def stocks_bt_run(p: BT):
 
     threading.Thread(target=work, daemon=True).start()
     return {"started": True, "days": days}
+
+
+PJOB = {"running": False, "stage": None, "error": None}
+
+
+@router.get("/positional/backtest")
+def pos_bt_get():
+    return {"job": PJOB, "result": store.kv_get("positional_backtest")}
+
+
+@router.post("/positional/backtest")
+def pos_bt_run():
+    if PJOB["running"]:
+        raise HTTPException(409, "already running")
+    src = CTX["src"]
+    if src is None or not getattr(src, "kite", None) or not src.logged_in():
+        raise HTTPException(409, "Kite login kavali")
+    uni = (store.kv_get("stocks_universe") or {}).get("uni")
+    if not uni:
+        raise HTTPException(409, "Stocks list inka ready kaaledu (login tarvata ~5 min)")
+    fut_tok = {u["symbol"]: u.get("fut_token") for u in (getattr(src, "universe", None) or [])}
+
+    def work():
+        PJOB.update(running=True, error=None, stage="starting")
+        try:
+            from . import positional
+            u = [{"symbol": s, "cash": v["cash"], "fut_token": fut_tok.get(s)} for s, v in uni.items()]
+            res = positional.run(src.kite, u, store.DATA / "cache" / "positional", 3.0, lambda s: PJOB.update(stage=s))
+            res["created_at"] = dt.datetime.now(IST).isoformat(timespec="seconds")
+            store.kv_set("positional_backtest", res)
+            PJOB["stage"] = "done"
+        except Exception as e:
+            PJOB.update(error=f"{type(e).__name__}: {e}", stage="failed")
+        finally:
+            PJOB["running"] = False
+
+    threading.Thread(target=work, daemon=True).start()
+    return {"started": True}

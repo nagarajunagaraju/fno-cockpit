@@ -425,3 +425,42 @@ def test_stocks_backtest_replay():
     for t in taken:
         per_day[t["day"]] = per_day.get(t["day"], 0) + 1
     assert all(v <= 2 for v in per_day.values())
+
+
+def test_positional_sweep_setup_and_trade():
+    from app.sensex import positional as P
+    d0 = dt.date(2025, 1, 1)
+    daily, nifty, fut = [], [], []
+    px = 100.0
+    days = []
+    d = d0
+    while len(days) < 300:
+        if d.weekday() < 5:
+            days.append(d.isoformat())
+        d += dt.timedelta(days=1)
+    for i, ds in enumerate(days):
+        px *= 1.002                                    # steady uptrend
+        lo, hi = px * 0.99, px * 1.01
+        if i == 255:                                   # an older swing high = liquidity target
+            hi = px * 1.15
+        if i == 280:                                   # stop hunt below 20-day low, close back up
+            lo = min(r["l"] for r in daily[-20:]) * 0.98
+        daily.append({"d": ds, "o": px, "h": hi, "l": lo, "c": px * 1.005 if i == 280 else px})
+        nifty.append({"d": ds, "c": 20000 + i})
+        fut.append({"d": ds, "oi": 1000 + i * 10})
+    cfg = {"min_rr": 1.0, "oi_filter": True, "max_hold": 15}
+    sus = P.setups(daily, fut, nifty, None, cfg)
+    assert any(s["d"] == days[280] and s["side"] == "BULL" for s in sus)
+    # 15-min bars for the next day: dip then break above the last 8 highs, then rally
+    m15 = {}
+    base = daily[281]["o"]
+    bars = []
+    for j in range(25):
+        p = base * (1 - 0.002 * j) if j < 10 else base * (0.98 + 0.004 * (j - 10))
+        bars.append({"t": f"{9 + (15 + 15 * j) // 60:02d}:{(15 + 15 * j) % 60:02d}", "h": p * 1.001, "l": p * 0.999, "c": p})
+    m15[days[281]] = bars
+    sus = [s for s in sus if s["d"] == days[280]]
+    tr = P.simulate("AAA", daily, m15, sus, cfg)
+    assert tr and tr[0]["entry_day"] == days[281] and tr[0]["r"] > -1.1
+    st = P.stats(tr)
+    assert st["trades"] == 1 and "max_loss_streak" in st
