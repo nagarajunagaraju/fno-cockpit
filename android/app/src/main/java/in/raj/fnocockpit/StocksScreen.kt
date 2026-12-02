@@ -76,6 +76,7 @@ fun StocksScreen(api: Api, go: (Screen) -> Unit) {
                 }
             }
         }
+        item { PositionalLiveCard(api) }
         item { PositionalBacktestCard(api) }
         item { StocksBacktestCard(api) }
         item {
@@ -111,6 +112,48 @@ private fun StocksBacktestCard(api: Api) {
     }
 }
 
+private fun posRules(r: JSONObject?): String = if (r == null) "—" else
+    "sweep ${r.optInt("sweep_lb")}d · vol ${if ((r.dbl("vol_mult") ?: 0.0) > 0) "${n(r.dbl("vol_mult"), 1)}x" else "any"} · OI ${if (r.optBoolean("oi_filter")) "on" else "off"} · RR 1:${r.optInt("min_rr")} · hold ${r.optInt("max_hold")}d"
+
+@Composable
+fun PositionalLiveCard(api: Api) {
+    val (d, err) = poll(30000) { api.obj("/api/sensex/positional/live") }
+    val rules = d?.optJSONObject("rules")
+    val st = d?.optJSONObject("state") ?: JSONObject()
+    Card(border = if (rules != null) Up else Line) {
+        Text("POSITIONAL (nelaki 3-5 best trades)", fontWeight = FontWeight.Bold)
+        ErrorText(err)
+        if (rules == null) {
+            Text("Off - quality backtest lo pass ayina rule vachaka automatic ga start avutundi.", color = Mut, fontSize = 12.sp)
+            return@Card
+        }
+        Text("Rule: ${posRules(rules)}", color = Mut, fontSize = 11.sp)
+        val pos = st.optJSONArray("positions").objs()
+        if (pos.isEmpty()) Text("Open positions levu.", color = Mut, fontSize = 13.sp)
+        pos.forEach { p ->
+            val up = p.optString("side") == "BULL"
+            Column(Modifier.fillMaxWidth().padding(vertical = 6.dp)) {
+                Text("${if (up) "🟢 BUY CE" else "🔴 BUY PE"} – ${p.optString("symbol")}", fontWeight = FontWeight.Bold, color = if (up) Up else Dn)
+                Text(p.optString("option"), fontSize = 12.sp, color = Acc)
+                KV2("Entry", n(p.dbl("entry")), "SL (daily close)", n(p.dbl("stop")), Color.Unspecified, Dn)
+                KV2("Target 1 (sagam)", n(p.dbl("t1")), "Target 2", n(p.dbl("t2")), Up, Up)
+                KV2("Hold till", p.optString("hold_till"), "Max loss", p.str("max_loss")?.let { "₹$it" } ?: "—")
+                if (p.optBoolean("half")) Text("T1 done - SL cost lo undi", color = Up, fontSize = 12.sp)
+            }
+        }
+        val watch = st.optJSONArray("watch").objs()
+        if (watch.isNotEmpty()) {
+            Text("Watch (15-min break ayithe BUY alert):", fontWeight = FontWeight.Medium, fontSize = 13.sp)
+            watch.forEach { w -> Text("• ${w.optString("symbol")} ${if (w.optString("side") == "BULL") "CE" else "PE"} (till ${w.optString("valid_till")})", fontSize = 12.sp) }
+        }
+        val hist = st.optJSONArray("history").objs().takeLast(10).reversed()
+        if (hist.isNotEmpty()) {
+            Text("Recent:", fontWeight = FontWeight.Medium, fontSize = 13.sp)
+            hist.forEach { h -> Text("${h.optString("symbol")} ${h.optString("entry_day")} → ${h.optString("exit_day")} ${h.optString("exit")}", fontSize = 12.sp, color = Mut) }
+        }
+    }
+}
+
 @Composable
 private fun PositionalBacktestCard(api: Api) {
     val scope = rememberCoroutineScope()
@@ -119,27 +162,30 @@ private fun PositionalBacktestCard(api: Api) {
     val job = b?.optJSONObject("job")
     val running = job?.optBoolean("running") == true
     Card(border = Acc) {
-        Text("Smart Money Quality setup (positional, 3 years)", fontWeight = FontWeight.SemiBold)
-        Text("Stop hunt + reclaim, 15-min structure break, RR 1:4+, nelaki max 5 trades", color = Mut, fontSize = 11.sp)
+        Text("Quality backtest (3 years, best rule search)", fontWeight = FontWeight.SemiBold)
+        Text("Stop hunt + reclaim, 15-min break, daily-close SL, T1 2R + T2 liquidity", color = Mut, fontSize = 11.sp)
         ErrorText(err ?: msg ?: job?.str("error"))
-        Button(enabled = !running, onClick = { scope.launch { msg = try { api.post("/api/sensex/positional/backtest", JSONObject()); "Started (first time 10-20 min)" } catch (e: Exception) { e.message } } }) {
+        Button(enabled = !running, onClick = { scope.launch { msg = try { api.post("/api/sensex/positional/backtest", JSONObject()); "Started (first time 15-25 min)" } catch (e: Exception) { e.message } } }) {
             Text(if (running) "Running: ${job?.optString("stage")}" else "Run quality backtest")
         }
         val r = b?.optJSONObject("result") ?: return@Card
         val v = r.optJSONObject("verdict") ?: JSONObject()
         Pill(v.optString("label"), if (v.optString("label") == "QUALITY EDGE") Up else Dn)
         Text(v.optString("text"), fontSize = 13.sp)
-        val vs = r.optJSONObject("variants") ?: JSONObject()
-        vs.keys().forEach { k ->
-            val x = vs.getJSONObject(k)
+        Text("${r.optInt("combos")} rule combinations · verify from ${r.optString("split")}", color = Mut, fontSize = 11.sp)
+        @Composable fun row(title: String, x: JSONObject?) {
+            if (x == null) return
             val a = x.optJSONObject("all") ?: JSONObject()
             val t = x.optJSONObject("test") ?: JSONObject()
-            Text(k, fontWeight = FontWeight.Medium, fontSize = 13.sp, modifier = Modifier.padding(top = 6.dp))
-            KV2("3y trades · win", "${a.optInt("trades")} · ${n(a.dbl("win_pct"), 0)}%", "Avg · total", "${signed(a.dbl("avg_r"))}R · ${signed(a.dbl("total_r"))}R",
-                Color.Unspecified, col(a.dbl("avg_r")))
-            KV2("Avg win", "${n(a.dbl("avg_win_r"))}R", "Loss streak max", "${a.optInt("max_loss_streak")}")
-            KV2("Trades/month", n(a.dbl("trades_per_month"), 1), "Last 1y avg", "${signed(t.dbl("avg_r"))}R (${t.optInt("trades")})", Color.Unspecified, col(t.dbl("avg_r")))
+            Text(title, fontWeight = FontWeight.Medium, fontSize = 13.sp, modifier = Modifier.padding(top = 6.dp))
+            Text(posRules(x.optJSONObject("rules")), color = Mut, fontSize = 11.sp)
+            KV2("3y trades · win", "${a.optInt("trades")} · ${n(a.dbl("win_pct"), 0)}%", "Avg · total", "${signed(a.dbl("avg_r"))}R · ${signed(a.dbl("total_r"))}R", Color.Unspecified, col(a.dbl("avg_r")))
+            KV2("Avg win", "${n(a.dbl("avg_win_r"))}R", "Max loss streak", "${a.optInt("max_loss_streak")}")
+            KV2("Trades/month", n(a.dbl("trades_per_month"), 1), "Last 1y", "${signed(t.dbl("avg_r"))}R (${t.optInt("trades")})", Color.Unspecified, col(t.dbl("avg_r")))
         }
+        row("✅ Best rule (live lo idi)", r.optJSONObject("winner"))
+        row("3 years lo best (reference)", r.optJSONObject("best_overall"))
+        Text(r.optString("criteria"), color = Mut, fontSize = 11.sp)
         Bullets(r.optJSONArray("notes").strs(), color = Mut)
     }
 }

@@ -11,7 +11,7 @@ from ..engine import store
 from . import backtest as bt
 
 router = APIRouter(prefix="/api/sensex", tags=["sensex"])
-CTX = {"live": None, "src": None, "stocks": None}
+CTX = {"live": None, "src": None, "stocks": None, "pos": None}
 JOB = {"running": False, "stage": None, "error": None}
 IST = dt.timezone(dt.timedelta(hours=5, minutes=30))
 
@@ -214,6 +214,10 @@ def pos_bt_run():
             res = positional.run(src.kite, u, store.DATA / "cache" / "positional", 3.0, lambda s: PJOB.update(stage=s))
             res["created_at"] = dt.datetime.now(IST).isoformat(timespec="seconds")
             store.kv_set("positional_backtest", res)
+            if res["verdict"]["label"] == "QUALITY EDGE":
+                store.kv_set("pos_rules", res["winner"]["rules"])      # live positional scanner uses it
+            else:
+                store.kv_set("pos_rules", None)
             PJOB["stage"] = "done"
         except Exception as e:
             PJOB.update(error=f"{type(e).__name__}: {e}", stage="failed")
@@ -222,3 +226,10 @@ def pos_bt_run():
 
     threading.Thread(target=work, daemon=True).start()
     return {"started": True}
+
+
+@router.get("/positional/live")
+def pos_live():
+    pl = CTX.get("pos")
+    return {"rules": store.kv_get("pos_rules"), "state": store.kv_get("pos_state") or {},
+            "status": pl.status if pl else None}

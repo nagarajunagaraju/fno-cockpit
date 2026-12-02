@@ -70,8 +70,14 @@ def setups(daily, fut_oi, nifty, sector, cfg):
             continue
         n50 = _sma(n_c, 50, ni)
         s200, s50, s50p = _sma(c, 200, i), _sma(c, 50, i), _sma(c, 50, i - 10)
-        lows20 = min(x["l"] for x in daily[i - 20:i])
-        highs20 = max(x["h"] for x in daily[i - 20:i])
+        lb = cfg.get("sweep_lb", 20)
+        lows20 = min(x["l"] for x in daily[i - lb:i])
+        highs20 = max(x["h"] for x in daily[i - lb:i])
+        vm = cfg.get("vol_mult", 0)
+        if vm:
+            av = sum(x.get("v", 0) for x in daily[i - 20:i]) / 20
+            if not av or r.get("v", 0) < vm * av:
+                continue
         rng = r["h"] - r["l"] or 1e-9
         clv = ((r["c"] - r["l"]) - (r["h"] - r["c"])) / rng
         si = s_idx.get(d)
@@ -129,34 +135,48 @@ def simulate(sym, daily, m15_by_day, sus, cfg):
         rr = abs(s["target"] - px) / risk
         if rr < cfg["min_rr"] or (up and s["target"] <= px) or (not up and s["target"] >= px):
             continue
-        stop, be = sl, False
-        res, exit_d, why = None, None, None
-        k0 = entry["k"]
-        for k in range(k0, min(len(daily), k0 + cfg["max_hold"])):
-            day = dates[k]
-            bars = m15_by_day.get(day) or [{"t": "x", "h": daily[k]["h"], "l": daily[k]["l"], "c": daily[k]["c"]}]
-            start = entry["j"] + 1 if k == k0 else 0
-            for b in bars[start:]:
-                if (up and b["l"] <= stop) or (not up and b["h"] >= stop):
-                    res, exit_d, why = ((stop - px) / risk * (1 if up else -1)), day, ("COST" if be else "SL")
-                    break
-                if (up and b["h"] >= s["target"]) or (not up and b["l"] <= s["target"]):
-                    res, exit_d, why = rr, day, "TARGET"
-                    break
-                if not be and ((b["h"] - px) if up else (px - b["l"])) >= 2 * risk:
-                    be, stop = True, px
-            if res is not None:
-                break
+        res, exit_d, why = manage(daily, dates, entry["k"], px, sl, risk, s["target"], up, cfg)
         if res is None:
-            last = daily[min(len(daily) - 1, k0 + cfg["max_hold"] - 1)]
-            if k0 + cfg["max_hold"] - 1 >= len(daily):
-                continue     # still open at the end of data
-            res, exit_d, why = (last["c"] - px) / risk * (1 if up else -1), last["d"], "TIME"
+            continue          # still open at the end of data
         busy_until = exit_d
         trades.append({"symbol": sym, "side": s["side"], "setup_day": s["d"], "entry_day": entry["day"],
                        "entry_t": entry["t"], "exit_day": exit_d, "exit": why, "rr": round(rr, 1),
                        "r": round(res - COST_R, 2), "risk_pct": round(risk / px * 100, 2)})
     return trades
+
+
+def plan_levels(px, sl, target, up):
+    """T1 = 2R (book half, SL to cost), T2 = liquidity target."""
+    risk = abs(px - sl)
+    t1 = px + 2 * risk if up else px - 2 * risk
+    if (up and t1 >= target) or (not up and t1 <= target):
+        t1 = (px + target) / 2
+    return t1
+
+
+def manage(daily, dates, k0, px, sl, risk, target, up, cfg):
+    """Daily management as the user follows it: SL on a daily CLOSE beyond the stop (exit at that close),
+    T1 (2R) touched -> half booked + stop to cost, T2 touched -> rest booked, max_hold sessions then exit at close.
+    Returns (R, exit_day, why) or (None, ..) if the data ends first."""
+    sgn = 1 if up else -1
+    t1 = plan_levels(px, sl, target, up)
+    t1_r = abs(t1 - px) / risk
+    t2_r = abs(target - px) / risk
+    stop, half, booked = sl, False, 0.0
+    last_k = min(len(daily) - 1, k0 + cfg["max_hold"] - 1)
+    for k in range(k0, last_k + 1):
+        b = daily[k]
+        if not half and ((b["h"] >= t1) if up else (b["l"] <= t1)):
+            half, booked, stop = True, 0.5 * t1_r, px
+        if half and ((b["h"] >= target) if up else (b["l"] <= target)):
+            return booked + 0.5 * t2_r, dates[k], "T2"
+        if (b["c"] < stop) if up else (b["c"] > stop):
+            leg = (b["c"] - px) / risk * sgn
+            return (booked + 0.5 * leg if half else leg), dates[k], ("COST" if half else "SL")
+    if k0 + cfg["max_hold"] - 1 >= len(daily):
+        return None, None, None
+    leg = (daily[last_k]["c"] - px) / risk * sgn
+    return (booked + 0.5 * leg if half else leg), dates[last_k], "TIME"
 
 
 def portfolio(trades, per_month=5, max_open=2):
@@ -195,67 +215,98 @@ def stats(tr):
             "exits": {k: sum(1 for t in tr if t["exit"] == k) for k in sorted({t["exit"] for t in tr})}}
 
 
-VARIANTS = {"RR 1:3": {"min_rr": 3, "oi_filter": True}, "RR 1:4 (main)": {"min_rr": 4, "oi_filter": True},
-            "RR 1:5": {"min_rr": 5, "oi_filter": True}, "RR 1:4 no OI filter": {"min_rr": 4, "oi_filter": False}}
+GRID = {"sweep_lb": [10, 20], "vol_mult": [0, 1.5], "oi_filter": [True, False], "min_rr": [3, 4, 5],
+        "max_hold": [10, 15]}
+
+
+def combos():
+    import itertools
+    keys = list(GRID)
+    return [dict(zip(keys, v)) for v in itertools.product(*GRID.values())]
+
+
+def load_stock(kite, u, start, end, m15_start, cache):
+    daily = fetch(kite, u["cash"], start, end, "day", cache, chunk_days=1900)
+    fut = fetch(kite, u["fut_token"], start, end, "day", cache, oi=True, continuous=True, chunk_days=1900) \
+        if u.get("fut_token") else []
+    m15 = fetch(kite, u["cash"], m15_start, end, "15minute", cache, chunk_days=190) if m15_start else []
+    m15_by = defaultdict(list)
+    for b in m15:
+        m15_by[b["d"]].append(b)
+    return daily, fut, m15_by
+
+
+def sector_daily(kite, sec, start, end, cache, memo):
+    if sec == "UNMAPPED":
+        return None
+    if sec not in memo:
+        try:
+            tok = kite.quote([f"NSE:{sec}"])[f"NSE:{sec}"]["instrument_token"]
+            memo[sec] = fetch(kite, tok, start, end, "day", cache, chunk_days=1900)
+        except Exception:
+            memo[sec] = None
+    return memo[sec]
 
 
 def run(kite, universe, cache: Path, years: float = 3.0, progress=None) -> dict:
-    """universe: [{"symbol", "cash", "fut_token"}]."""
+    """universe: [{"symbol", "cash", "fut_token"}]. Tries every rule combination, picks on the first
+    2/3 of the period (train), verifies on the last 1/3 (test)."""
     end = dt.date.today()
     start = end - dt.timedelta(days=int(365 * years) + 320)       # + warm-up for the 200 DMA
     m15_start = end - dt.timedelta(days=int(365 * years))
+    split = (m15_start + dt.timedelta(days=int(365 * years * 2 / 3))).isoformat()
     q = kite.quote(["NSE:NIFTY 50"])
     nifty = fetch(kite, q["NSE:NIFTY 50"]["instrument_token"], start, end, "day", cache, chunk_days=1900)
-    sectors = {}
-    per_variant = {k: [] for k in VARIANTS}
+    memo: dict = {}
+    cs = combos()
+    per = [[] for _ in cs]
     notes = []
     for n, u in enumerate(universe):
         if progress:
             progress(f"{n + 1}/{len(universe)} {u['symbol']}")
         try:
-            daily = fetch(kite, u["cash"], start, end, "day", cache, chunk_days=1900)
-            fut = fetch(kite, u["fut_token"], start, end, "day", cache, oi=True, continuous=True, chunk_days=1900) \
-                if u.get("fut_token") else []
-            m15 = fetch(kite, u["cash"], m15_start, end, "15minute", cache, chunk_days=190)
+            daily, fut, m15_by = load_stock(kite, u, start, end, m15_start, cache)
         except Exception as e:
             notes.append(f"{u['symbol']}: {e}")
             continue
-        sec = sector_of(u["symbol"])
-        if sec != "UNMAPPED" and sec not in sectors:
-            try:
-                tok = kite.quote([f"NSE:{sec}"])[f"NSE:{sec}"]["instrument_token"]
-                sectors[sec] = fetch(kite, tok, start, end, "day", cache, chunk_days=1900)
-            except Exception:
-                sectors[sec] = None
-        m15_by = defaultdict(list)
-        for b in m15:
-            m15_by[b["d"]].append(b)
-        if not fut:
-            notes.append(f"{u['symbol']}: futures OI history ledu - OI filter lekunda")
-        for name, vc in VARIANTS.items():
-            cfg = {"max_hold": 15, **vc}
+        sec = sector_daily(kite, sector_of(u["symbol"]), start, end, cache, memo)
+        for k, c in enumerate(cs):
+            cfg = dict(c)
             if not fut:
-                cfg["oi_filter"] = False
-            sus = setups(daily, fut, nifty, sectors.get(sec), cfg)
-            sus = [s for s in sus if s["d"] >= m15_start.isoformat()]
-            per_variant[name] += simulate(u["symbol"], daily, m15_by, sus, cfg)
-    res = {}
-    for name, tr in per_variant.items():
+                if cfg["oi_filter"]:
+                    continue
+            sus = [x for x in setups(daily, fut, nifty, sec, cfg) if x["d"] >= m15_start.isoformat()]
+            per[k] += simulate(u["symbol"], daily, m15_by, sus, cfg)
+    rows = []
+    for c, tr in zip(cs, per):
         taken = portfolio(tr)
-        days = sorted({t["entry_day"] for t in taken})
-        split = days[int(len(days) * 2 / 3)] if len(days) >= 6 else (days[-1] if days else "")
-        res[name] = {"all": stats(taken), "train": stats([t for t in taken if t["entry_day"] < split]),
-                     "test": stats([t for t in taken if t["entry_day"] >= split]), "test_from": split,
-                     "signals_before_limits": len(tr), "recent": taken[-25:]}
-    main = res["RR 1:4 (main)"]["test"]
-    ok = main.get("trades", 0) >= 10 and main.get("avg_r", -1) > 0.3
-    verdict = {"label": "QUALITY EDGE" if ok else ("NOT ENOUGH TRADES" if main.get("trades", 0) < 10 else "NO EDGE"),
-               "text": ("Last 1 year (verify period) lo kuda profit: avg {:+.2f}R/trade, win {}%. Paper 1 month, tarvata 1 lot."
-                        .format(main["avg_r"], main["win_pct"]) if ok else
-                        "Verify period lo 10 kanna takkuva trades - inka data/stocks kavali." if main.get("trades", 0) < 10 else
-                        "Verify period lo setup profit ivvaledu. Real money vaddu, rules marchi malli test cheddam.")}
-    return {"ok": True, "stocks": len(universe), "years": years, "variants": res, "verdict": verdict,
-            "notes": ["R = stock lo SL distance. Monthly ITM option (delta ~0.7) lo sumaru 0.7x move vastundi; theta valla inka takkuva.",
-                      "Results dates history ledu - live lo results unna stocks skip chestam.",
+        rows.append({"rules": c, "all": stats(taken), "train": stats([t for t in taken if t["entry_day"] < split]),
+                     "test": stats([t for t in taken if t["entry_day"] >= split]), "recent": taken[-20:]})
+
+    def good_train(s):
+        return s.get("trades", 0) >= 15 and s.get("avg_r", -9) >= 0.3 and s.get("max_dd_r", -99) >= -8
+
+    def good_test(s):
+        return s.get("trades", 0) >= 6 and s.get("avg_r", -9) >= 0.2 and s.get("max_dd_r", -99) >= -8
+
+    picked = sorted([r for r in rows if good_train(r["train"])], key=lambda r: -r["train"]["total_r"])[:8]
+    for r in picked:
+        r["passed_test"] = good_test(r["test"])
+    winner = next((r for r in picked if r["passed_test"]), None)
+    if winner:
+        t = winner["test"]
+        verdict = {"label": "QUALITY EDGE",
+                   "text": f"Best rule verify period (last 1 year) lo kuda pass: avg {t['avg_r']:+.2f}R/trade, win {t['win_pct']}%, "
+                           f"{t['trades']} trades. Ee rule live lo automatic ga pettanu - 1 month paper, tarvata 1 lot."}
+    elif picked:
+        verdict = {"label": "NO EDGE", "text": "Train lo baga unna rules verify period lo fail ayyayi. Live pettaledu."}
+    else:
+        verdict = {"label": "NO EDGE", "text": "Ye combination kuda train period lo quality criteria pass avvaledu. Live pettaledu."}
+    best_all = max(rows, key=lambda r: r["all"].get("total_r", -99))
+    return {"ok": True, "stocks": len(universe), "years": years, "combos": len(cs), "split": split,
+            "verdict": verdict, "winner": winner, "top": picked, "best_overall": best_all,
+            "criteria": "Train: >=15 trades, avg >= +0.3R, DD >= -8R. Verify (last 1y): >=6 trades, avg >= +0.2R. Costs 0.07R/trade.",
+            "notes": ["R = stock lo SL distance. Monthly ITM option (delta ~0.7) lo sumaru 0.7x; theta valla konchem takkuva.",
+                      "Results dates history ledu - live lo results unna stocks skip.",
                       "Universe = ippati top liquid stocks (survivorship bias).",
-                      "Max 5 trades/month, 2 open at a time - live laane."] + notes[:5]}
+                      "Max 5 trades/month, 2 open at a time."] + notes[:5]}

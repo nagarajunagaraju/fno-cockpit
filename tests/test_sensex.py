@@ -464,3 +464,40 @@ def test_positional_sweep_setup_and_trade():
     assert tr and tr[0]["entry_day"] == days[281] and tr[0]["r"] > -1.1
     st = P.stats(tr)
     assert st["trades"] == 1 and "max_loss_streak" in st
+
+
+def test_positional_manage_daily_close_rules():
+    from app.sensex import positional as P
+    days = [f"2026-11-{d:02d}" for d in range(2, 30)]
+    # entry 100, SL 98 (risk 2) -> T1 104, T2 110
+    path = [(101, 99, 100.5), (104.5, 100, 103), (106, 102, 105), (111, 105, 110)]
+    daily = [{"d": days[i], "h": h, "l": l, "c": c} for i, (h, l, c) in enumerate(path)]
+    r, d, why = P.manage(daily, days, 0, 100, 98, 2, 110, True, {"max_hold": 10})
+    assert why == "T2" and abs(r - (0.5 * 2 + 0.5 * 5)) < 1e-9
+    # close below SL on day 2 -> exit at close (loss can be a bit more than 1R)
+    path2 = [(101, 99, 100.5), (100, 96, 97)]
+    daily2 = [{"d": days[i], "h": h, "l": l, "c": c} for i, (h, l, c) in enumerate(path2)]
+    r2, d2, why2 = P.manage(daily2, days, 0, 100, 98, 2, 110, True, {"max_hold": 10})
+    assert why2 == "SL" and r2 == -1.5
+    # intraday dip below SL but close above -> still holding (daily-close stop)
+    path3 = [(101, 97, 99)] + [(100, 99, 99.5)] * 9
+    daily3 = [{"d": days[i], "h": h, "l": l, "c": c} for i, (h, l, c) in enumerate(path3)]
+    r3, d3, why3 = P.manage(daily3, days, 0, 100, 98, 2, 110, True, {"max_hold": 10})
+    assert why3 == "TIME"
+
+
+def test_poslive_card_and_review():
+    from app.engine.config import merged
+    from app.engine import store
+    from app.sensex.positional_live import PosLive
+    cfg = merged({})
+    pl = PosLive(FakeSrcStocks(), FakeManager(), lambda: cfg)
+    now = dt.datetime(2026, 12, 2, 11, 0, tzinfo=dt.timezone(dt.timedelta(hours=5, minutes=30)))
+    w = {"symbol": "AAA", "side": "BULL", "sweep": 1000.0, "target": 1100.0, "setup_day": "2026-12-01"}
+    card = pl._card(pl.src.kite, now, w, 1020.0, 999.0, 3.8, {"max_hold": 10, "min_rr": 3}, {"cash": 10})
+    assert card["t1"] == 1062.0 and card["hold_till"] == "2026-12-15" and "AAA26DEC" in card["option"]
+    assert pl.manager.emitted and "BUY CE" in pl.manager.emitted[-1][2]
+    st = {"watch": [], "positions": [card], "history": []}
+    daily = [{"d": "2026-12-03", "h": 1065, "l": 1015, "c": 1050}]
+    txt = pl._review(card, daily, dt.date(2026, 12, 3), st)
+    assert "Target 1" in txt and card["half"] and card["stop"] == 1020.0
