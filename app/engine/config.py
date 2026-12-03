@@ -124,6 +124,7 @@ DEFAULTS: dict = {
 
     # ---- v4: Sensex-only mode ----------------------------------------------------
     "stock_scanner": False,           # stock pullback scanner off (Sensex live commentary is the engine)
+    "stocks_enabled": False,          # stocks commentary engine off - Sensex only mode
     "sensex_avoid_expiry_day": True,  # on expiry day use the next weekly expiry (theta)
     "sensex_target_delta": 0.55,
     "sensex_max_spread_pct": 3.0,

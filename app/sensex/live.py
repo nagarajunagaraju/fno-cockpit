@@ -316,7 +316,10 @@ class SensexLive:
             self.comm = self.comm[-500:]
         store.kv_set(f"sensex_comm:{self.day}", self.comm[-300:])
         if notify and e.get("important") and e["kind"] != "SIGNAL" and not e.get("replayed"):
-            self.manager.emit(ist_now(), "SENSEX", f"Sensex {e['t']}: {e['kind']}", e["text"])
+            side = "CE" if "CE" in e["text"] else "PE" if "PE" in e["text"] else ""
+            title = {"SETUP": f"⚡ Sensex setup ready {side}".strip(), "T1": "🎯 Sensex target / SL to cost",
+                     "EXIT": "Sensex exit", "WAIT": "Sensex: wait"}.get(e["kind"], f"Sensex {e['t']}: {e['kind']}")
+            self.manager.emit(ist_now(), "SENSEX", title, f"{e['t']} - {e['text']}")
 
     # ------------------------------------------------------------------ option contract + paper signal
     def pick_contract(self, side: str, spot: float, now) -> dict:
@@ -391,7 +394,7 @@ class SensexLive:
                 "why_entry": e["text"], "why_strike": f"{c['strike']:g}{typ}: delta {dlt:.2f} (target {cfg['sensex_target_delta']}), "
                                                      f"spread {c['spread_pct']}%, IV {c['iv']}%, OI {c['oi']:,}",
                 "invalidation": f"Sensex 1-min close {'below' if side == 'BULL' else 'above'} {fmt(e['spot_sl'])}"}
-        title = (f"BUY {c['ts']} | Sensex {'paiki' if side == 'BULL' else 'kindiki'} | "
+        title = (f"🟢 BUY {c['ts']} | Sensex {'paiki' if side == 'BULL' else 'kindiki'} | "
                  f"Entry {plan['entry_range'][0]}-{plan['entry_range'][1]}")
         ev = {"symbol": "SENSEX", "direction": side, "trigger": {"level": spot}, "score": 0, "grade": None,
               "own_limits": True, "title": title}

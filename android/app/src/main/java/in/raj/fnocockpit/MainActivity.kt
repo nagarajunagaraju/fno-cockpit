@@ -77,13 +77,13 @@ fun App(prefs: Prefs, openSignal: MutableState<Long>) {
     }
     BackHandler(enabled = stack.isNotEmpty()) { screen = stack.removeAt(stack.lastIndex) }
     val api = remember(prefs.serverUrl, prefs.token, screen) { Api(prefs.serverUrl, prefs.token) }
-    val isTab = screen in listOf(Screen.Sensex, Screen.Stocks, Screen.Home, Screen.More)
+    val isTab = screen in listOf(Screen.Sensex, Screen.Home, Screen.Paper, Screen.More)
 
     Scaffold(
         bottomBar = {
             if (isTab) NavigationBar {
-                listOf(Triple(Screen.Sensex, "Sensex", Icons.Filled.Search), Triple(Screen.Stocks, "Stocks", Icons.Filled.ShoppingCart),
-                    Triple(Screen.Home, "Signals", Icons.Filled.Notifications), Triple(Screen.More, "More", Icons.Filled.Menu)).forEach { (s, l, i) ->
+                listOf(Triple(Screen.Sensex, "Sensex", Icons.Filled.Search), Triple(Screen.Home, "Signals", Icons.Filled.Notifications),
+                    Triple(Screen.Paper, "Paper", Icons.Filled.ShoppingCart), Triple(Screen.More, "More", Icons.Filled.Menu)).forEach { (s, l, i) ->
                     NavigationBarItem(selected = screen == s, onClick = { tab(s) }, icon = { Icon(i, l) }, label = { Text(l) })
                 }
             }
@@ -173,8 +173,7 @@ fun HomeScreen(api: Api, prefs: Prefs, go: (Screen) -> Unit) {
             }
         }
         val rep = d.optJSONObject("wl")?.optJSONObject("report")
-        item { WatchlistCard(rep, d.optJSONObject("wl")?.optString("today") ?: "", go) }
-        item { SmfHomeCard(d.optJSONObject("smf")?.optJSONObject("report"), go) }
+
         val counts = sc.optJSONObject("counts") ?: JSONObject()
         val bull = sc.optJSONArray("bullish").objs(); val bear = sc.optJSONArray("bearish").objs()
         item {
@@ -208,7 +207,7 @@ fun HomeScreen(api: Api, prefs: Prefs, go: (Screen) -> Unit) {
 fun MoreScreen(go: (Screen) -> Unit) {
     Column(Modifier.fillMaxSize().padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
         Text("More", fontSize = 22.sp, fontWeight = FontWeight.Bold)
-        listOf("Paper trading" to Screen.Paper, "Smart Money (SMF) - evening lists" to Screen.Smf, "Signal history" to Screen.History, "Backtesting" to Screen.Backtest, "Risk management" to Screen.Risk,
+        listOf("Smart Money (SMF) - evening lists" to Screen.Smf, "Signal history" to Screen.History, "Backtesting" to Screen.Backtest, "Risk management" to Screen.Risk,
             "Data / API health" to Screen.Health, "Settings (server, token, alerts)" to Screen.Settings).forEach { (t, s) ->
             Card(onClick = { go(s) }) { Text(t, fontSize = 16.sp) }
         }
